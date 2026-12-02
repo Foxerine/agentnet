@@ -2576,6 +2576,161 @@ class TestSpawnCwd(Base):
         self.assertEqual(killed, [], '目录不可用时必须在终止旧实例之前拒绝')
 
 
+class TestSpawnListedTrust(Base):
+    """其它 harness 的信任名单（``[roles.*].trusted_dirs_file`` + ``trusted_dirs_key``）。
+
+    名单外的目录里，交互启动会停在信任对话框；被人按掉后那次会话也不跑用户钩子。
+    要守住：拉起前把启动目录所在的 git 根登记进名单，只追加这一项、其余原样；被拦下的拉起不留改动。
+    """
+
+    KEY = 'trustedWorkspaces'
+
+    def setUp(self) -> None:
+        super().setUp()
+        import subprocess
+        from unittest import mock
+        self.repo = _make_repo(self.tmp / 'repo')
+        self.wt = (self.tmp / 'repo-wt').resolve()
+        _git(self.repo, 'worktree', 'add', '-q', '--detach', str(self.wt))
+        os.chdir(self.repo)
+        os.environ.pop(an.WORKSPACE_CWD_ENV, None)
+        self.addCleanup(os.environ.pop, an.WORKSPACE_CWD_ENV, None)
+        self.register()
+
+        def toplevel(path: Path) -> str:
+            return os.path.normpath(subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'],
+                                                   capture_output=True, text=True, check=True).stdout.strip())
+        self.wt_entry = toplevel(self.wt)
+        self.repo_entry = toplevel(self.repo)
+        # 假的 harness 配置：⛔ 别读写真实那份。
+        self.trust_file = self.tmp / 'harness' / 'settings.json'
+        self.trust_file.parent.mkdir()
+        self.role: dict[str, object] = {
+            'command': 'fakeharness', 'claude_compatible': False, 'args': ['{prompt}'],
+            'trusted_dirs_file': str(self.trust_file), 'trusted_dirs_key': self.KEY,
+        }
+        patcher = mock.patch.object(an.Config, 'role', lambda name: self.role)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_list(self, listed: object, **extra: object) -> None:
+        self.trust_file.write_text(json.dumps({**extra, self.KEY: listed}), encoding='utf-8')
+
+    def data(self) -> dict[str, object]:
+        return json.loads(self.trust_file.read_text(encoding='utf-8'))
+
+    def lock_dir(self) -> Path:
+        return self.trust_file.with_name(self.trust_file.name + '.agentnet.lock')
+
+    def real_spawn(self, **overrides: object) -> list[dict[str, object]]:
+        """真走一遍 spawn，只截住拉起子实例那一次 Popen；git 调用照常执行。"""
+        import contextlib
+        import io
+        from unittest import mock
+        calls: list[dict[str, object]] = []
+        real_popen = an.subprocess.Popen
+
+        def fake_popen(argv: list[str], **kw: object) -> object:
+            if len(argv) > 2 and argv[2] == 'run':
+                calls.append({'argv': argv, **kw})
+                return None
+            return real_popen(argv, **kw)
+
+        with mock.patch.object(an.subprocess, 'Popen', fake_popen), \
+                contextlib.redirect_stdout(io.StringIO()):
+            an.cmd_spawn(an.spawn_args(**{'task': 't', 'mode': 'background', 'cwd': str(self.wt),
+                                          'no_reminder': True, 'skip_healthcheck': True,
+                                          **overrides}))
+        return calls
+
+    def test_unlisted_worktree_is_registered_then_launched(self) -> None:
+        other = os.path.normpath('C:/elsewhere/project')
+        self.write_list([other], theme='dark')
+        self.assertIsNotNone(an.listed_trust_problem(str(self.wt), self.trust_file, self.KEY), '前提：起初不在名单里')
+        self.assertEqual(len(self.real_spawn()), 1)
+        self.assertEqual(self.data(), {'theme': 'dark', self.KEY: [other, self.wt_entry]},
+                         '只该追加这一项，别的键与已有项原样保留')
+        self.assertFalse(self.lock_dir().exists(), '登记完没有释放锁')
+
+    def test_listed_dir_left_byte_identical(self) -> None:
+        """已在名单里（大小写、分隔符写法不同也算）⇒ 不重写文件。"""
+        self.write_list([self.wt_entry.upper().replace('\\', '/')])
+        before = self.trust_file.read_bytes()
+        self.assertEqual(len(self.real_spawn()), 1)
+        self.assertEqual(self.trust_file.read_bytes(), before)
+
+    def test_missing_file_is_created(self) -> None:
+        self.assertEqual(len(self.real_spawn()), 1)
+        self.assertEqual(self.data(), {self.KEY: [self.wt_entry]})
+
+    def test_without_cwd_registers_the_spawner_dir(self) -> None:
+        """不带 --cwd 也登记：发起方在这个目录里工作，不代表另一种 harness 信任它。"""
+        self.write_list([])
+        self.assertEqual(len(self.real_spawn(cwd=None)), 1)
+        self.assertEqual(self.data(), {self.KEY: [self.repo_entry]})
+
+    def test_role_without_trust_keys_touches_nothing(self) -> None:
+        del self.role['trusted_dirs_file'], self.role['trusted_dirs_key']
+        self.assertEqual(len(self.real_spawn()), 1)
+        self.assertFalse(self.trust_file.exists())
+
+    def test_half_configured_role_refused(self) -> None:
+        del self.role['trusted_dirs_key']
+        with self.assertRaises(SystemExit):
+            self.real_spawn()
+        self.assertFalse(self.trust_file.exists())
+
+    def test_dry_run_reports_but_never_writes(self) -> None:
+        import contextlib
+        import io
+        self.write_list([])
+        before = self.trust_file.read_bytes()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            an.cmd_spawn(an.spawn_args(task='t', mode='background', dry_run=True, cwd=str(self.wt)))
+        self.assertIn('不在', buf.getvalue())
+        self.assertEqual(self.trust_file.read_bytes(), before)
+
+    def test_refused_spawn_leaves_file_untouched(self) -> None:
+        """登记排在所有拦截之后：后端不可达被拦下时，名单不留改动。"""
+        from unittest import mock
+        self.write_list([])
+        before = self.trust_file.read_bytes()
+        self.role['healthcheck_url'] = 'http://127.0.0.1:9/'
+        with mock.patch.object(an, 'url_reachable', lambda url: (False, 'down')), \
+                self.assertRaises(SystemExit):
+            self.real_spawn(skip_healthcheck=False)
+        self.assertEqual(self.trust_file.read_bytes(), before)
+
+    def test_held_lock_refuses_without_writing_or_launching(self) -> None:
+        """锁被别的 spawn 持有：等满就放弃，⛔ 不抢锁、不写、不拉起，也不删别人的锁。"""
+        from unittest import mock
+        self.write_list([])
+        self.lock_dir().mkdir()
+        before = self.trust_file.read_bytes()
+        with mock.patch.object(an, 'LISTED_TRUST_LOCK_WAIT_S', 0.3), self.assertRaises(SystemExit):
+            self.real_spawn()
+        self.assertEqual(self.trust_file.read_bytes(), before)
+        self.assertTrue(self.lock_dir().is_dir(), '把别人持有的锁删掉了')
+        self.assertEqual(list(an.Ctx().agents_dir.glob('*/inbox/*.md')), [], '拦下时不该已经投出任务信')
+
+    def test_malformed_list_refused_without_writing(self) -> None:
+        self.write_list('not-a-list')
+        before = self.trust_file.read_bytes()
+        with self.assertRaises(SystemExit):
+            self.real_spawn()
+        self.assertEqual(self.trust_file.read_bytes(), before)
+        self.assertFalse(self.lock_dir().exists(), '失败路径没有释放锁')
+
+    def test_write_that_does_not_take_effect_refuses_launch(self) -> None:
+        from unittest import mock
+        self.write_list([])
+        with mock.patch.object(an, 'listed_trust_problem', lambda directory, file, key: '仍不在名单里'), \
+                self.assertRaises(SystemExit):
+            self.real_spawn()
+        self.assertEqual(list(an.Ctx().agents_dir.glob('*/inbox/*.md')), [], '复查失败时不该已经投出任务信')
+
+
 class TestOneshotSessionGuidance(Base):
     """一次性调用形态（`-p`）**不得**收到任何"挂收信器"的引导。
 

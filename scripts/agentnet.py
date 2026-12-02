@@ -232,6 +232,26 @@ class Config:
         return value
 
     @classmethod
+    def role_trusted_dirs(cls, name: str) -> tuple[Path, str] | None:
+        """该角色的 harness 把「已信任目录」记在哪：``[roles.*].trusted_dirs_file`` 指向的 JSON 文件里，
+        顶层键 ``trusted_dirs_key`` 下的路径数组。两项都不配返回 ``None``（不登记）。
+
+        为什么要它：有的 harness（如 Antigravity CLI 的 ``trustedWorkspaces``）交互启动在名单外的目录时，
+        先停在「是否信任此目录」对话框，而被拉起的实例没有人去按键 ⇒ 不领信、也不报错。
+        实测还有更隐蔽的一层：对话框被人按掉之后，这次会话仍按未信任的目录运行，用户配置的钩子一个都不跑。
+        配了这两项，spawn 在拉起前把启动目录所在的 git 根登记进名单（见 :func:`grant_listed_trust`）。
+        与 Claude Code 的信任不同，这一步不限于 ``--cwd``：发起方自己在某个目录里工作，
+        不代表另一种 harness 信任那个目录。
+        """
+        role = cls.role(name)
+        file, key = role.get('trusted_dirs_file'), role.get('trusted_dirs_key')
+        if file is None and key is None:
+            return None
+        if not (isinstance(file, str) and file and isinstance(key, str) and key):
+            _die(f"角色 `{name}` 的 trusted_dirs_file 与 trusted_dirs_key 须同时配置，且都是非空字符串：{CONFIG_PATH}")
+        return Path(file), key
+
+    @classmethod
     def role_arm_poller(cls, name: str) -> bool:
         """该角色的实例**该不该挂收信器**（``[roles.*].arm_poller``，默认 ``true``）。
 
@@ -6954,16 +6974,48 @@ CLAUDE_CONFIG_LOCK_WAIT_S = 15.0
 等满仍拿不到，多半是进程崩溃留下的锁目录，那要人来确认，⛔ 不自动抢。"""
 
 
+@contextlib.contextmanager
+def _dir_lock(lock: Path, wait_s: float) -> Iterator[bool]:
+    """持锁 = 成功创建空目录 ``lock``（proper-lockfile 的判定法）。产出「是否拿到了锁」。
+
+    等满 ``wait_s`` 秒仍拿不到就产出 ``False``，⛔ 不抢锁：锁目录可能属于正在写配置的进程。
+    拿到的锁在离开 ``with`` 时释放（含 ``return`` 与异常路径）；没拿到的锁不碰。
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                yield False
+                return
+            time.sleep(0.1)
+    try:
+        yield True
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            lock.rmdir()
+
+
+def git_toplevel(directory: str) -> tuple[str, str | None]:
+    """``directory`` 所在的 git 根（``git rev-parse --show-toplevel`` 的原样输出）。返回 (根, 失败原因)。"""
+    proc = subprocess.run(['git', '-C', directory, 'rev-parse', '--show-toplevel'],
+                          capture_output=True, text=True, check=False, timeout=15)
+    root = proc.stdout.strip()
+    if proc.returncode != 0 or not root:
+        return '', proc.stderr.strip() or f"git 退出码 {proc.returncode}"
+    return root, None
+
+
 def claude_trust_key(directory: str) -> tuple[str, str | None]:
     """Claude Code 记录信任用的键：``directory`` 所在的 git 根（正斜杠）。返回 (键, 问题)。
 
     Claude Code 只在**当前 git 根**上找信任记录，worktree 的 git 根是它自己，不继承主树。
     """
-    proc = subprocess.run(['git', '-C', directory, 'rev-parse', '--show-toplevel'],
-                          capture_output=True, text=True, check=False, timeout=15)
-    root = proc.stdout.strip()
-    if proc.returncode != 0 or not root:
-        return '', f"取不到 {directory} 的 git 根，无法确认 Claude Code 是否信任它：{proc.stderr.strip()}"
+    root, error = git_toplevel(directory)
+    if error is not None:
+        return '', f"取不到 {directory} 的 git 根，无法确认 Claude Code 是否信任它：{error}"
     return root.replace('\\', '/'), None
 
 
@@ -7017,19 +7069,12 @@ def grant_claude_trust(directory: str, config_path: Path) -> str | None:
         return problem
     manual = (f"\n  也可以人工处理：在 {key} 里交互式运行一次 claude，接受信任对话框后退出，再重新拉起。")
     lock = config_path.with_name(f"{config_path.name}.lock")
-    deadline = time.monotonic() + CLAUDE_CONFIG_LOCK_WAIT_S
-    while True:
-        try:
-            lock.mkdir()
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                return (f"等了 {CLAUDE_CONFIG_LOCK_WAIT_S:g} 秒仍拿不到 Claude Code 的配置锁 {lock}，"
-                        f"没有登记信任 {key}。\n"
-                        f"  Claude Code 写配置时锁只持有一瞬；一直不释放多半是崩溃留下的。"
-                        f"确认没有 Claude Code 正在启动或退出后，删掉这个空目录再重试。" + manual)
-            time.sleep(0.1)
-    try:
+    with _dir_lock(lock, CLAUDE_CONFIG_LOCK_WAIT_S) as held:
+        if not held:
+            return (f"等了 {CLAUDE_CONFIG_LOCK_WAIT_S:g} 秒仍拿不到 Claude Code 的配置锁 {lock}，"
+                    f"没有登记信任 {key}。\n"
+                    f"  Claude Code 写配置时锁只持有一瞬；一直不释放多半是崩溃留下的。"
+                    f"确认没有 Claude Code 正在启动或退出后，删掉这个空目录再重试。" + manual)
         try:
             data = json.loads(read_text_with_retry(config_path))
         except (OSError, ValueError) as exc:
@@ -7054,11 +7099,105 @@ def grant_claude_trust(directory: str, config_path: Path) -> str | None:
             _atomic_write(config_path, json.dumps(data, ensure_ascii=False, indent=2))
         except OSError as exc:
             return f"写不回 Claude Code 配置 {config_path}，没有登记信任 {key}：{exc}" + manual
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            lock.rmdir()
     after = claude_trust_problem(directory, config_path)
     return None if after is None else f"已写入配置，但复查仍未通过：{after}" + manual
+
+
+LISTED_TRUST_LOCK_WAIT_S = 15.0
+"""等 agentnet 自己那把信任名单锁的上限（秒）。持有它的只有同时进行的 spawn，每次一瞬。"""
+
+
+def listed_trust_entry(directory: str) -> tuple[str, str | None]:
+    """要登记进信任名单的那一项：``directory`` 所在的 git 根，用本机原生分隔符。返回 (路径, 问题)。
+
+    取 git 根与 :func:`claude_trust_key` 一致：spawn 的启动目录是仓库根或某棵 worktree 的根。
+    """
+    root, error = git_toplevel(directory)
+    if error is not None:
+        return '', f"取不到 {directory} 的 git 根，无法确认它是否被信任：{error}"
+    return os.path.normpath(root), None
+
+
+def _load_trust_list(file: Path, key: str) -> tuple[dict[str, Any], list[Any]]:
+    """读出整份配置与其中的信任名单。文件不存在 ⇒ ``({}, [])``。读不了或结构不对 ⇒ ``ValueError``。"""
+    if not file.exists():
+        return {}, []
+    try:
+        data = json.loads(read_text_with_retry(file))
+    except OSError as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(data, dict):
+        raise ValueError("顶层不是 JSON 对象")
+    listed = data.get(key, [])
+    if not isinstance(listed, list):
+        raise ValueError(f"{key} 不是数组")
+    return data, listed
+
+
+def _listed(entry: str, listed: list[Any]) -> bool:
+    want = os.path.normcase(entry)
+    return any(isinstance(p, str) and os.path.normcase(os.path.normpath(p)) == want for p in listed)
+
+
+def listed_trust_problem(directory: str, file: Path, key: str) -> str | None:
+    """**只读**检查：``directory`` 所在的 git 根是否已在 ``file`` 顶层数组 ``key`` 里。在则返回 ``None``。
+
+    比较时忽略大小写与分隔符写法。写由 :func:`grant_listed_trust` 负责，本函数不写。
+    """
+    entry, problem = listed_trust_entry(directory)
+    if problem:
+        return problem
+    try:
+        _, listed = _load_trust_list(file, key)
+    except ValueError as exc:
+        return f"读不了信任名单 {file}，无法确认是否信任 {entry}：{exc}"
+    if _listed(entry, listed):
+        return None
+    return (f"{entry} 不在 {file} 的 {key} 里：直接启动的实例会停在「是否信任此目录」对话框，"
+            f"不领任务、也不报错。")
+
+
+def grant_listed_trust(directory: str, file: Path, key: str) -> str | None:
+    """把 ``directory`` 所在的 git 根追加进 ``file`` 顶层数组 ``key``。
+    成功返回 ``None``；失败返回问题说明，此时文件未被改动。
+
+    授权范围与 :func:`grant_claude_trust` 相同：只给 spawn 的启动目录用——发起方自己的目录，
+    或经 :func:`spawn_cwd_problem` 确认与发起方同属一个 git 仓库的 ``--cwd``。
+
+    写法：
+
+    1. 先拿 agentnet 自己的目录锁 ``<文件名>.agentnet.lock``：同时进行的几个 spawn 各自重读、追加、
+       写回，不串行就会互相冲掉对方那一项。等不到就放弃，⛔ 不抢锁。
+    2. 持锁期间从磁盘重读整份文件；已在名单里就不写，否则只往这一个数组末尾追加一项，其余原样保留；
+       写临时文件再原子替换。
+    3. 写完用 :func:`listed_trust_problem` 复查，⛔ 不假定写了就生效。
+
+    已知边界：harness 自己写这份文件时不看这把锁（没有已知的锁协议）。它若在我们写入之后、
+    新实例启动读取之前，拿手里的旧内容整份写回，这一项会丢，新实例照样停在对话框上；重新拉起即可。
+    """
+    entry, problem = listed_trust_entry(directory)
+    if problem:
+        return problem
+    if not file.parent.is_dir():
+        return f"信任名单所在的目录不存在：{file.parent}（这个 harness 装好、启动过吗？），没有登记信任 {entry}。"
+    lock = file.with_name(f"{file.name}.agentnet.lock")
+    with _dir_lock(lock, LISTED_TRUST_LOCK_WAIT_S) as held:
+        if not held:
+            return (f"等了 {LISTED_TRUST_LOCK_WAIT_S:g} 秒仍拿不到 {lock}，没有登记信任 {entry}。\n"
+                    f"  这把锁只在 spawn 登记信任时持有一瞬；一直不释放多半是崩溃留下的，"
+                    f"确认没有 spawn 正在进行后删掉这个空目录再重试。")
+        try:
+            data, listed = _load_trust_list(file, key)
+        except ValueError as exc:
+            return f"读不了信任名单 {file}，没有登记信任 {entry}：{exc}"
+        if not _listed(entry, listed):
+            data[key] = [*listed, entry]
+            try:
+                _atomic_write(file, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+            except OSError as exc:
+                return f"写不回信任名单 {file}，没有登记信任 {entry}：{exc}"
+    after = listed_trust_problem(directory, file, key)
+    return None if after is None else f"已写入 {file}，但复查仍未通过：{after}"
 
 
 def _args_spawn(p: argparse.ArgumentParser) -> None:
@@ -7171,6 +7310,16 @@ def cmd_spawn(args: argparse.Namespace) -> None:
                   f"          真拉起时会先在 {config_path} 里登记信任（同仓库目录由 spawn --cwd 代为登记）。")
         elif trust_problem:
             trust_config = config_path
+    # 同理，其它 harness 的信任名单（见 Config.role_trusted_dirs）：这里只查，登记同样排在所有拦截之后。
+    trusted_dirs = Config.role_trusted_dirs(role_name)
+    listed_trust_pending = False
+    if trusted_dirs is not None:
+        listed_problem = listed_trust_problem(launch_cwd, *trusted_dirs)
+        if listed_problem and args.dry_run:
+            print(f"[dry-run] {listed_problem}\n"
+                  f"          真拉起时会先把它登记进 {trusted_dirs[0]}。")
+        elif listed_problem:
+            listed_trust_pending = True
     health = Config.role_healthcheck(role_name)
     if health and args.skip_healthcheck:
         print(f"[warn] 已跳过后端预检（--skip-healthcheck）。"
@@ -7206,6 +7355,11 @@ def cmd_spawn(args: argparse.Namespace) -> None:
             _die(grant_problem)
         print(f"[OK] 已在 {trust_config} 里信任 {launch_cwd} 所在的 git 根"
               f"（与你同属一个 git 仓库，由 spawn --cwd 代为登记）")
+    if trusted_dirs is not None and listed_trust_pending:
+        grant_problem = grant_listed_trust(launch_cwd, *trusted_dirs)
+        if grant_problem:
+            _die(grant_problem)
+        print(f"[OK] 已把 {launch_cwd} 所在的 git 根登记进 {trusted_dirs[0]} 的 {trusted_dirs[1]}")
 
     child_kind = launcher_name
     # 🔴 引导提示词按「这个 harness 挂收信器有没有用」分档（2026-09-18，见
