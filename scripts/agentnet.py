@@ -1136,6 +1136,23 @@ def session_owner_pid() -> int | None:
     return pid if pid_alive(pid) else None
 
 
+def killed_session_lingering(meta: dict[str, Any], pid: int) -> bool:
+    """这次调用是否来自一个已被 ``agentnet kill`` 终止、但进程还没退干净的会话。
+
+    判据：登记的 status 是 ``exited``（只有 kill 写它），**且**调用方的 pid 就是登记的那个
+    （被终止的那个会话进程）。pid 不同说明是另一个会话进程在用这个身份——例如人类把会话
+    重新接回来、由新的启动进程登记——这种情况照常放行。
+
+    为什么需要它（2026-12-04 实测）：远程会话的本机启动进程被 kill 后，远端的会话还要等
+    连接层判定断线（实测约 60–80 秒）才结束。这段时间里它照常重挂收信器，而 ``poll`` 启动时
+    会把 status 写回 active ⇒ 花名册上被 kill 的实例「复活」；此时启动进程已死，新轮询器也
+    不跟随任何会话进程（见 :func:`session_owner_pid`），于是成了一直刷心跳的孤儿（实测 2 小时以上），
+    投给它的信被取走、没人看。Stop 钩子还会一再要求它重挂收信器，白白多跑几轮。
+    """
+    return (str(meta.get('status')) == STATUS_EXITED and pid > 0
+            and int(meta.get('pid') or 0) == pid)
+
+
 class Workspace:
     """一个 workspace 的**纯目录视图**——不含身份，可安全用于查看别人的分区。
 
@@ -5392,6 +5409,12 @@ def poll_loop(args: argparse.Namespace, *, stream: bool) -> None:
                   f"     若要回到网络：`agentnet restore {ctx.agent_id[:8]}`，再重新挂上收信器。")
             return
         _die("你还没注册。先跑 `agentnet register`。")
+    meta, _ = read_info(ctx.info_path)
+    if killed_session_lingering(meta, ctx.pid):
+        # 退 0：期望状态（不再收信）已经达成，同上面已归档的情形。
+        print(f"[OK] 你已被 `agentnet kill` 终止（status = {STATUS_EXITED}），"
+              f"不挂收信器、不改写登记——本进程直接退出。")
+        return
     ensure_agent_home(ctx)
 
     # 认领所有权：这一次是**无条件**写——新来的就是新主人。
@@ -5828,7 +5851,10 @@ def cmd_drain(args: argparse.Namespace) -> None:
     # ⇒ **为了把指引写清楚，反而让任务本身看不见了**。
     #
     # ⇒ 判据从「是不是一次性会话」扩成「**这个实例到底需不需要轮询器**」。
-    needs_poller = not is_oneshot_session() and wants_poller()
+    # 被 kill 的会话在退出前的最后几十秒里，⛔ 再要求它重挂收信器（poll 也会拒绝），
+    # 否则每次拦截都是白跑一轮。
+    needs_poller = (not is_oneshot_session() and wants_poller()
+                    and not killed_session_lingering(meta, ctx.pid))
     if not armed and needs_poller:
         chunks.append(unarmed_chunk(blocked_so_far))
 
@@ -8121,6 +8147,8 @@ def _run_session_hook(args: argparse.Namespace, payload: dict[str, Any], ctx: Ct
         return
 
     first_time = not ctx.info_path.exists()
+    if not first_time and killed_session_lingering(read_info(ctx.info_path)[0], ctx.pid):
+        return  # 同 cmd_poll：被 kill 的会话在退出前触发的钩子，⛔ 把它写回 active
     ensure_agent_home(ctx)
     updates: dict[str, Any] = {
         'pid': ctx.pid, 'status': STATUS_ACTIVE,

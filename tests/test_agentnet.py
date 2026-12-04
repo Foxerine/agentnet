@@ -3659,5 +3659,90 @@ class TestPollerFollowsSessionOwner(Base):
         self.assertNotIn('poller_pid', meta)
 
 
+class TestKilledSessionIsNotResurrected(Base):
+    """被 kill、但会话进程还没退干净时，它自己发起的调用⛔ 把它写回 active。
+
+    2026-12-04 实测：远程会话被 kill 后要等连接层判定断线（约 60–80 秒）才真正结束。
+    这段时间里它重挂了收信器，`poll` 启动时把 status 写回 active ⇒ 花名册上它「复活」，
+    新轮询器不跟随任何会话进程，成了刷心跳的孤儿；Stop 钩子还一再要求它重挂，白跑几轮。
+    每条用例都配一条「换了会话进程」的反向用例：判据不能放宽成「exited 一律拒绝」，
+    否则把会话重新接回来的正当路径也堵死了。
+    """
+
+    def kill_self(self) -> an.Ctx:
+        self.register()
+        ctx = self.ctx()
+        an.merge_info(ctx.info_path, {'status': an.STATUS_EXITED, 'pid': ctx.pid, 'poller_pid': None})
+        return ctx
+
+    def as_another_process(self, ctx: an.Ctx) -> None:
+        """登记里的 pid 换成别的值 ⇒ 当前调用方不再是被终止的那个会话进程。"""
+        an.merge_info(ctx.info_path, {'pid': ctx.pid + 1})
+
+    def run_poll(self) -> str:
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            an.cmd_poll(an.build_parser().parse_args(['poll', '--interval', '1', '--max-wait', '1']))
+        return out.getvalue()
+
+    def run_session_start(self, ctx: an.Ctx) -> None:
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            an._run_session_hook(an.build_parser().parse_args(['hook', 'session-start']), {}, ctx)
+
+    def stop_hook_output(self) -> str:
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            an.cmd_drain(an.build_parser().parse_args(['drain', '--hook']))
+        return out.getvalue()
+
+    def test_poll_from_the_killed_session_keeps_it_exited(self) -> None:
+        ctx = self.kill_self()
+        started = time.monotonic()
+        out = self.run_poll()
+        meta, _ = an.read_info(ctx.info_path)
+        self.assertEqual(meta.get('status'), an.STATUS_EXITED)
+        self.assertNotIn('poller_pid', meta, '不得认领收信器，否则就是刷心跳的孤儿')
+        self.assertIn('agentnet kill', out)
+        self.assertLess(time.monotonic() - started, 1, '不该进入轮询循环')
+
+    def test_poll_from_another_process_still_claims(self) -> None:
+        ctx = self.kill_self()
+        self.as_another_process(ctx)
+        self.run_poll()
+        meta, _ = an.read_info(ctx.info_path)
+        self.assertEqual(meta.get('status'), an.STATUS_ACTIVE)
+
+    def test_session_start_from_the_killed_session_keeps_it_exited(self) -> None:
+        ctx = self.kill_self()
+        self.run_session_start(ctx)
+        meta, _ = an.read_info(ctx.info_path)
+        self.assertEqual(meta.get('status'), an.STATUS_EXITED)
+
+    def test_session_start_from_a_new_process_rejoins(self) -> None:
+        """会话被重新接回时由新的启动进程触发 SessionStart ⇒ 照常回到 active、登记新 pid。"""
+        ctx = self.kill_self()
+        self.as_another_process(ctx)
+        self.run_session_start(ctx)
+        meta, _ = an.read_info(ctx.info_path)
+        self.assertEqual(meta.get('status'), an.STATUS_ACTIVE)
+        self.assertEqual(meta.get('pid'), ctx.pid)
+
+    def test_stop_hook_does_not_demand_a_poller_from_the_killed_session(self) -> None:
+        self.kill_self()
+        self.assertNotIn('"block"', self.stop_hook_output())
+
+    def test_stop_hook_still_demands_a_poller_from_another_process(self) -> None:
+        """对照：同样没挂收信器，只是 pid 不同 ⇒ 照常拦（证明上一条不是空真）。"""
+        ctx = self.kill_self()
+        self.as_another_process(ctx)
+        self.assertIn('"block"', self.stop_hook_output())
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
