@@ -503,6 +503,7 @@ class TestSpawnWindowTargeting(Base):
         from unittest import mock
         real_which = an.shutil.which
         for patcher in (mock.patch.object(an, 'in_windows_terminal', lambda: True),
+                        mock.patch.object(an, 'current_windows_desktop', lambda: 'Default'),
                         mock.patch.object(an.shutil, 'which',
                                           lambda name, *a, **k: 'wt.exe' if name == 'wt'
                                           else real_which(name, *a, **k))):
@@ -2501,6 +2502,7 @@ class TestSpawnCwd(Base):
         from unittest import mock
         real_which = an.shutil.which
         with mock.patch.object(an, 'in_windows_terminal', lambda: True), \
+                mock.patch.object(an, 'current_windows_desktop', lambda: 'Default'), \
                 mock.patch.object(an.shutil, 'which',
                                   lambda name, *a, **k: 'wt.exe' if name == 'wt'
                                   else real_which(name, *a, **k)):
@@ -3776,6 +3778,8 @@ class TestAntigravityIdentity(Base):
     def test_build_child_env_drops_antigravity_markers(self) -> None:
         base = {
             'PATH': 'x',
+            'AI_AGENT': 'claude-code_2-1-337_agent',
+            'CLAUDECODE': '1',
             'ANTIGRAVITY_CONVERSATION_ID': 'parent-conv',
             'ANTIGRAVITY_AGENT': '1',
             'ANTIGRAVITY_TRAJECTORY_ID': 'parent-traj',
@@ -3785,7 +3789,7 @@ class TestAntigravityIdentity(Base):
         child = an.build_child_env(base, 'child-id-1234', 'review', {'AGENTNET_ROLE': 'reviewer'})
         self.assertEqual(child['AGENTNET_ID'], 'child-id-1234')
         self.assertEqual(child['AGENTNET_ROLE'], 'reviewer')
-        for marker in ('ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_AGENT',
+        for marker in ('AI_AGENT', 'CLAUDECODE', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_AGENT',
                        'ANTIGRAVITY_TRAJECTORY_ID', 'ANTIGRAVITY_SOURCE_METADATA',
                        'CODEX_SESSION_ID'):
             self.assertNotIn(marker, child)
@@ -3873,6 +3877,74 @@ class TestGitDiscovery(Base):
             self.assertIsNotNone(problem)
             self.assertIn('超时', problem or '')
             self.assertNotIn('不在 git 仓库里', problem or '')
+
+
+    def test_non_default_windows_desktop_blocks_wt_and_allows_foreground(self) -> None:
+        from unittest import mock
+        real_which = an.shutil.which
+        with mock.patch.object(an, 'current_windows_desktop', lambda: 'exebox-TESTDESKTOP'), \
+                mock.patch.object(an, 'in_windows_terminal', lambda: True), \
+                mock.patch.object(an.shutil, 'which',
+                                  lambda name, *a, **k: 'wt.exe' if name == 'wt'
+                                  else real_which(name, *a, **k)):
+            for mode in ('tab', 'window', 'pane', 'named'):
+                with self.assertRaises(SystemExit):
+                    an.build_launch(
+                        mode=mode, window='shared', title='t', cwd='C:/x',
+                        child=['python', 'agentnet.py', 'run'], slug='ws-1', allow_focus=False)
+            argv, effective, target, notes = an.build_launch(
+                mode='foreground', window='shared', title='t', cwd='C:/x',
+                child=['python', 'agentnet.py', 'run'], slug='ws-1', allow_focus=False)
+            self.assertEqual(effective, 'foreground')
+            self.assertEqual(argv, ['python', 'agentnet.py', 'run'])
+            self.assertEqual(target, '')
+            self.assertEqual(notes, [])
+
+            _, bg_effective, _, bg_notes = an.build_launch(
+                mode='background', window='shared', title='t', cwd='C:/x',
+                child=['python', 'agentnet.py', 'run'], slug='ws-1', allow_focus=False)
+            self.assertEqual(bg_effective, 'background')
+            self.assertTrue(any('exebox-TESTDESKTOP' in n for n in bg_notes), bg_notes)
+
+    def test_kill_and_archive_force_clean_unstarted_pid0_shell(self) -> None:
+        from unittest import mock
+        self.register(name='caller')
+        ctx = self.ctx()
+        shell_id = 'dead0001-1111-4000-8000-000000000001'
+        shell_dir = ctx.agents_dir / shell_id
+        for sub in ('inbox', 'read', 'sent'):
+            (shell_dir / sub).mkdir(parents=True, exist_ok=True)
+        an.merge_info(shell_dir / 'info.md', {
+            'id': shell_id, 'workspace': ctx.slug, 'kind': 'agy', 'cwd': str(self.tmp),
+            'registered_at': an.now(), 'pid': 0, 'status': an.STATUS_ACTIVE,
+            'last_active': an.now(), 'display_name': 'ghost-shell', 'topics': [],
+        })
+        # 无 --force 仍拒绝
+        with self.assertRaises(SystemExit):
+            an.cmd_kill(an.build_parser().parse_args(['kill', shell_id[:8]]))
+        # 有活进程引用该 id 时即便 --force 也拒绝
+        with mock.patch.object(an, '_live_pids_for_agent_id', lambda aid: [99999]):
+            with self.assertRaises(SystemExit):
+                an.cmd_kill(an.build_parser().parse_args(['kill', '--force', shell_id[:8]]))
+        # 确认无活进程时 kill --force 成功标记 exited
+        with mock.patch.object(an, '_live_pids_for_agent_id', lambda aid: []):
+            an.cmd_kill(an.build_parser().parse_args(['kill', '--force', shell_id[:8]]))
+        meta, _ = an.read_info(shell_dir / 'info.md')
+        self.assertEqual(meta['status'], an.STATUS_EXITED)
+
+        # archive --force 也能清理刚创建的活跃 pid=0 空壳
+        shell2_id = 'dead0002-2222-4000-8000-000000000002'
+        shell2_dir = ctx.agents_dir / shell2_id
+        for sub in ('inbox', 'read', 'sent'):
+            (shell2_dir / sub).mkdir(parents=True, exist_ok=True)
+        an.merge_info(shell2_dir / 'info.md', {
+            'id': shell2_id, 'workspace': ctx.slug, 'kind': 'agy', 'cwd': str(self.tmp),
+            'registered_at': an.now(), 'pid': 0, 'status': an.STATUS_ACTIVE,
+            'last_active': an.now(), 'display_name': 'ghost-shell2', 'topics': [],
+        })
+        with mock.patch.object(an, '_live_pids_for_agent_id', lambda aid: []):
+            an.cmd_archive(an.build_parser().parse_args(['archive', '--force', shell2_id[:8]]))
+        self.assertFalse(shell2_dir.exists())
 
 
 if __name__ == '__main__':

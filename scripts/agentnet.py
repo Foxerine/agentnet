@@ -6233,7 +6233,7 @@ def cmd_log(args: argparse.Namespace) -> None:
 # 拉起、控制与通用包装
 # ══════════════════════════════════════════════════════════════════════════
 
-SPAWN_MODES = ('tab', 'window', 'pane', 'named', 'background')
+SPAWN_MODES = ('tab', 'window', 'pane', 'named', 'background', 'foreground')
 
 def url_reachable(url: str, timeout: float = 3.0) -> tuple[bool, str]:
     """**有没有人在监听**。任何 HTTP 应答（含 4xx/5xx）都算可达。
@@ -6446,6 +6446,8 @@ commander.js 的 variadic 选项没有终止符：``--disallowed-tools A,B "提�
 
 
 INHERITED_MARKERS_TO_DROP = (
+    'AI_AGENT',
+    'CLAUDECODE',
     'CLAUDE_CODE_CHILD_SESSION',
     'CLAUDE_PID',
     'CLAUDE_CODE_SESSION_ID',
@@ -6890,6 +6892,32 @@ def workspace_window_name(slug: str) -> str:
     return f"agentnet-{slug}"
 
 
+def current_windows_desktop() -> str | None:
+    """Windows 下当前线程所在的 Desktop 名称（正常交互桌面为 ``Default``）。非 Windows 或查询失败返回 ``None``。
+
+    某些 harness 在 Windows 上执行命令时会把子进程放进非 ``Default`` 的隔离隐藏桌面；
+    ``wt.exe`` / ``WindowsTerminal.exe`` 在这类桌面里启动后会静默退出且不会拉起内层命令
+    （导致 ``spawn`` 报 ``[OK]`` 但子实例永远停在 ``pid = 0``）。
+    """
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        hdesk = u32.GetThreadDesktop(k32.GetCurrentThreadId())
+        if not hdesk:
+            return None
+        buf = ctypes.create_unicode_buffer(256)
+        needed = ctypes.c_uint(0)
+        # UOI_NAME = 2
+        if not u32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            return None
+        return buf.value or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def script_path() -> str:
     return str(Path(__file__).resolve())
 
@@ -6903,7 +6931,7 @@ def build_launch(
         slug: str,
         allow_focus: bool = True,
 ) -> tuple[list[str], str, str, list[str]]:
-    """组装最终要 Popen 的参数表。
+    """组装最终要 Popen / run 的参数表。
 
     返回 (argv, 实际生效的 mode, 目标窗口, 降级说明)。降级**显式返回**而不是静默改行为。
     """
@@ -6915,8 +6943,27 @@ def build_launch(
         window = ''
 
     notes: list[str] = []
+    if mode == 'foreground':
+        return child, 'foreground', '', notes
+
+    desktop = current_windows_desktop()
+    non_default_desktop = desktop is not None and desktop.lower() != 'default'
+    if non_default_desktop and mode in ('tab', 'window', 'pane', 'named'):
+        _die(
+            f"当前进程运行在隔离 Windows 桌面 `{desktop}`（非交互桌面 Default），"
+            f"在此桌面下调用 `wt.exe`（--mode {mode}）会静默退出且不会启动子进程（留下 pid = 0 空壳）。\n"
+            f"  ✅ 合规做法二选一：\n"
+            f"     1. 改用 `--mode foreground`，并由当前 harness 的长驻后台 / daemon 原语托管本命令；\n"
+            f"     2. 若需要可见的 Windows Terminal 窗口/页签，请由用户或普通交互桌面上的实例执行 `agentnet spawn`。"
+        )
+
     effective = mode
-    if mode != 'background' and not shutil.which('wt'):
+    if mode == 'background' and non_default_desktop:
+        notes.append(
+            f"当前位于隔离桌面 `{desktop}`：独立后台子进程可能在 shell 命令退出时被宿主回收；"
+            f"若出现 `pid = 0`，请改用 `--mode foreground` 配合宿主长驻后台 / daemon 原语"
+        )
+    elif mode != 'background' and not shutil.which('wt'):
         effective = 'background'
         notes.append('未找到 wt.exe —— 降级为 background（无可见终端）')
     elif mode in ('tab', 'pane') and not in_windows_terminal():
@@ -7392,7 +7439,7 @@ def _args_spawn(p: argparse.ArgumentParser) -> None:
     'spawn',
     '拉起一个新 agent（默认开在本 workspace 的约定窗口）并转交任务',
     'agentnet spawn (--task-file t.md | --task "...") [--role <角色名>] '
-    '[--mode tab|window|pane|named|background] [--window shared|current|<名字>] '
+    '[--mode tab|window|pane|named|background|foreground] [--window shared|current|<名字>] '
     '[--topics a,b] [--name x] [--cwd <同仓库目录>] [--no-reminder] [--dry-run]',
     detail=('**先跑 `agentnet roles` 看菜单。**\n'
             '**角色、启动命令、权限模式都来自人类维护的策略配置**，agent 只能报一个角色名——'
@@ -7665,6 +7712,25 @@ def cmd_spawn(args: argparse.Namespace) -> None:
     if reminder_id is not None:
         activate_reminder(ctx, ctx.agent_id, reminder_id)
 
+    if effective_mode == 'foreground':
+        print(f"[OK] 前台托管拉起 {new_id[:8]}  role={role_name}({launcher_spec})  "
+              f"perm={permission_mode}  mode=foreground  name={name}")
+        if needs_anchor:
+            print(f"  工作目录：{launch_cwd}（workspace 仍是你的 {ctx.slug}）")
+        print("  任务已投进它的收件箱；本进程将持续托管子实例直到其退出。")
+        if reminder_id is not None:
+            print(f"  回执提醒 {reminder_id[:8]}：1h 后首次，一次性"
+                  f"（它任何一封回信即销账；`agentnet reminder list` 可查）")
+        sys.stdout.flush()
+        try:
+            done = subprocess.run(argv, cwd=launch_cwd, close_fds=True,
+                                  stdin=subprocess.DEVNULL, check=False)
+        except FileNotFoundError as exc:
+            _die(f"启动失败（找不到可执行文件）: {argv[0]}\n  {exc}")
+        if done.returncode != 0:
+            sys.exit(done.returncode)
+        return
+
     try:
         # 🔴 `stdin=DEVNULL` 不可省（2026-09-18 实测）：不给的话子进程**继承发起方的 stdin**。
         # 实测 `codex exec` 会打印 `Reading additional input from stdin...` 并**真的去读**
@@ -7757,15 +7823,80 @@ def terminate_pid(pid: int) -> tuple[bool, str]:
     return (not pid_alive(pid)), 'SIGTERM/SIGKILL'
 
 
+def _live_pids_for_agent_id(agent_id: str) -> list[int] | None:
+    """扫描系统活进程命令行，找出引用 ``agent_id`` 的进程 PID（排除本进程及其祖先链）。查询失败返回 ``None``。
+
+    用于 ``kill --force`` / ``archive --force`` 清理 ``pid == 0`` 的未启动空壳前的安全复核：
+    若该实例只是启动慢、实际已有 ``agentnet run --id <id>`` 在跑，必须拒绝按空壳清理。
+    排除祖先链是为了防止调用方传入完整 UUID 跑 ``kill --force <full-uuid>`` 时误把自己的父 shell 算进去。
+    """
+    me = os.getpid()
+    if os.name == 'nt':
+        cmd = (
+            "$procs = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CommandLine; "
+            "$byId = @{}; foreach ($p in $procs) { $byId[[int]$p.ProcessId] = [int]$p.ParentProcessId }; "
+            "$skip = New-Object 'System.Collections.Generic.HashSet[int]'; "
+            "$cur = [int]$env:AGENTNET_SCAN_SELF; "
+            "while ($cur -gt 0 -and $skip.Add($cur)) { $cur = if ($byId.ContainsKey($cur)) { $byId[$cur] } else { 0 } }; "
+            "$skip.Add([int]$PID) | Out-Null; "
+            "$procs | Where-Object { -not $skip.Contains([int]$_.ProcessId) -and $_.CommandLine -and $_.CommandLine.Contains($env:AGENTNET_SCAN_ID) } | "
+            "Select-Object -ExpandProperty ProcessId"
+        )
+        env = dict(os.environ, AGENTNET_SCAN_ID=agent_id, AGENTNET_SCAN_SELF=str(me))
+        try:
+            proc = subprocess.run(
+                ['powershell', '-NoProfile', '-Command', cmd],
+                capture_output=True, text=True, check=False, timeout=15, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        return [int(ln.strip()) for ln in proc.stdout.splitlines() if ln.strip().isdigit()]
+    try:
+        proc = subprocess.run(['ps', '-eo', 'pid=,ppid=,args='],
+                              capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    ppid_of: dict[int, int] = {}
+    entries: list[tuple[int, str]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            pid_val, ppid_val = int(parts[0]), int(parts[1])
+            ppid_of[pid_val] = ppid_val
+            entries.append((pid_val, parts[2]))
+    skip: set[int] = set()
+    cur = me
+    while cur > 0 and cur not in skip:
+        skip.add(cur)
+        cur = ppid_of.get(cur, 0)
+    return [pid_val for pid_val, cmdline in entries if pid_val not in skip and agent_id in cmdline]
+
+
+def _confirm_unstarted_shell_dead(agent_id: str) -> tuple[bool, str]:
+    """核实 ``pid == 0`` 的登记确实没有关联活进程。返回 ``(可安全清理, 说明)``。"""
+    live = _live_pids_for_agent_id(agent_id)
+    if live is None:
+        return False, '无法扫描系统进程表，无法确认该 pid=0 实例是否仍在启动中'
+    if live:
+        return False, f"检测到仍有活进程引用该实例 id（pid={', '.join(str(p) for p in live)}），不能按空壳清理"
+    return True, '未启动空壳（pid=0 且确认无关联活进程）'
+
+
 def _args_kill(p: argparse.ArgumentParser) -> None:
     p.add_argument('target', help='目标 agent id（可用前缀）')
+    p.add_argument('--force', action='store_true',
+                   help='允许清理 pid=0 的未启动空壳（会先核实系统无关联活进程）')
 
 
 @command(
     'kill',
     '终止一个 agent 实例',
-    'agentnet kill <id前缀>',
-    detail='只有在**确认 pid 已消失之后**才写它的 status——单写者规则不允许在目标还活着时替它写。',
+    'agentnet kill <id前缀> [--force]',
+    detail=('只有在**确认 pid 已消失之后**才写它的 status——单写者规则不允许在目标还活着时替它写。'
+            '对从未真正启动的 `pid = 0` 空壳，加 `--force` 会在确认无关联活进程后标记退出并静音提醒。'),
     add_args=_args_kill,
 )
 def cmd_kill(args: argparse.Namespace) -> None:
@@ -7775,9 +7906,13 @@ def cmd_kill(args: argparse.Namespace) -> None:
         _die("不能 kill 自己。要退出用 `agentnet exit`（会归档你的往来）。")
     meta, _ = read_info(ctx.info_path_of(target))
     pid = int(meta.get('pid') or 0)
-    ok, how = terminate_pid(pid)
+    if pid <= 0 and args.force:
+        ok, how = _confirm_unstarted_shell_dead(target)
+    else:
+        ok, how = terminate_pid(pid)
     if not ok:
-        _die(f"未能确认 {target[:8]} (pid {pid}) 已终止（尝试：{how}）。**未改写它的 status。**")
+        hint = "\n  若确认从未启动，可试 `agentnet kill --force`（会先核查无关联活进程）。" if pid <= 0 and not args.force else ""
+        _die(f"未能确认 {target[:8]} (pid {pid}) 已终止（尝试：{how}）。**未改写它的 status。**{hint}")
     merge_info(ctx.info_path_of(target), {'status': STATUS_EXITED, 'poller_pid': None})
     print(f"[OK] 已终止 {target[:8]} (pid {pid}) —— {how}；status → {STATUS_EXITED}")
     # 🔴 **你亲手杀掉的实例，不该再来信说「它至今没回信」**（2026-09-18 补）。
@@ -9023,7 +9158,10 @@ def cmd_archive(args: argparse.Namespace) -> None:
         _die(f"{target[:8]} 还活着（心跳新鲜）。确要归档请加 --force（会先终止它）。")
     if status == STATUS_ACTIVE:
         pid = int(meta.get('pid') or 0)
-        ok, how = terminate_pid(pid)
+        if pid <= 0:
+            ok, how = _confirm_unstarted_shell_dead(target)
+        else:
+            ok, how = terminate_pid(pid)
         if not ok:
             _die(f"未能确认 {target[:8]} 已终止（{how}），中止归档。")
         print(f"  已先终止 pid {pid} —— {how}")

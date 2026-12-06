@@ -335,7 +335,7 @@ agentnet log "在做什么" [--plan <计划文件路径>] [--pivot]
 拉起一个新 agent（默认开在本 workspace 的约定窗口）并转交任务
 
 ```
-agentnet spawn (--task-file t.md | --task "...") [--role <角色名>] [--mode tab|window|pane|named|background] [--window shared|current|<名字>] [--topics a,b] [--name x] [--cwd <同仓库目录>] [--no-reminder] [--dry-run]
+agentnet spawn (--task-file t.md | --task "...") [--role <角色名>] [--mode tab|window|pane|named|background|foreground] [--window shared|current|<名字>] [--topics a,b] [--name x] [--cwd <同仓库目录>] [--no-reminder] [--dry-run]
 ```
 
 **先跑 `agentnet roles` 看菜单。**
@@ -354,10 +354,10 @@ agentnet spawn (--task-file t.md | --task "...") [--role <角色名>] [--mode ta
 终止一个 agent 实例
 
 ```
-agentnet kill <id前缀>
+agentnet kill <id前缀> [--force]
 ```
 
-只有在**确认 pid 已消失之后**才写它的 status——单写者规则不允许在目标还活着时替它写。
+只有在**确认 pid 已消失之后**才写它的 status——单写者规则不允许在目标还活着时替它写。对从未真正启动的 `pid = 0` 空壳，加 `--force` 会在确认无关联活进程后标记退出并静音提醒。
 
 ### `reset`
 
