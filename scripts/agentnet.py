@@ -6963,21 +6963,128 @@ def build_launch(
     return argv, effective, target, notes
 
 
+GIT_REV_PARSE_TIMEOUT_S = 30
+"""外部 ``git rev-parse`` 回退路径的超时上限（秒）。常规主仓与 worktree 走纯 Python 文件查找，不启子进程。"""
+
+_GIT_OVERRIDE_ENVS = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_CEILING_DIRECTORIES')
+_GIT_NOT_REPO = 'not_repo'
+_GIT_FALLBACK = 'fallback'
+
+
+def _resolve_git_common_from_dir(git_dir: Path) -> Path | None:
+    """给定已确认的 ``git_dir``（含 ``HEAD``），解析其 common dir；结构异常返回 ``None``。"""
+    commondir_file = git_dir / 'commondir'
+    if commondir_file.is_file():
+        try:
+            raw = commondir_file.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            return None
+        target = raw[0].strip() if raw else ''
+        if not target:
+            return None
+        candidate = Path(target)
+        if not candidate.is_absolute():
+            candidate = git_dir / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        return resolved if resolved.is_dir() else None
+    return git_dir
+
+
+def _discover_git_dirs(path: Path) -> tuple[Path, Path] | str:
+    """纯 Python 沿目录向上解析标准 git 工作树的 ``(toplevel, common_dir)``。
+
+    返回三种可区分结果：
+    - ``(toplevel, common_dir)``：命中标准主仓 / worktree / submodule（两者均为已 ``resolve()`` 的目录）；
+    - ``_GIT_NOT_REPO``：确定不在任何 git 仓库内（遍历到磁盘根均无 ``.git``）；
+    - ``_GIT_FALLBACK``：遇到非标准场景（存在 ``GIT_DIR``/``GIT_WORK_TREE``/``GIT_CEILING_DIRECTORIES``、
+      路径位于 ``.git`` 目录内部、或 ``.git`` 结构异常），交由外部 ``git rev-parse`` 给权威结果。
+
+    为什么先走纯 Python：在 Windows 上 ``git.exe`` 冷启动或并发调用时偶发阻塞超过 15~35 秒，
+    而 ``spawn`` 的 ``--cwd`` 校验与信任名单检查只需知道顶层目录和 common dir；纯文件查找耗时 < 1ms，
+    免于每次 ``spawn`` 都去起外部子进程。
+    """
+    if any((os.environ.get(k) or '').strip() for k in _GIT_OVERRIDE_ENVS):
+        return _GIT_FALLBACK
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return _GIT_FALLBACK
+    if resolved.is_file():
+        resolved = resolved.parent
+    elif not resolved.is_dir():
+        return _GIT_NOT_REPO
+    if any(part == '.git' for part in resolved.parts):
+        return _GIT_FALLBACK
+    for cur in (resolved, *resolved.parents):
+        dot_git = cur / '.git'
+        if not dot_git.exists() and not dot_git.is_symlink():
+            continue
+        if dot_git.is_dir():
+            if not (dot_git / 'HEAD').is_file():
+                return _GIT_FALLBACK
+            common = _resolve_git_common_from_dir(dot_git.resolve())
+            return (cur, common) if common is not None else _GIT_FALLBACK
+        if dot_git.is_file():
+            try:
+                lines = dot_git.read_text(encoding='utf-8', errors='replace').splitlines()
+            except OSError:
+                return _GIT_FALLBACK
+            first = lines[0].strip() if lines else ''
+            if not first.lower().startswith('gitdir:'):
+                return _GIT_FALLBACK
+            raw_dir = first[len('gitdir:'):].strip()
+            if not raw_dir:
+                return _GIT_FALLBACK
+            git_dir = Path(raw_dir)
+            if not git_dir.is_absolute():
+                git_dir = cur / git_dir
+            try:
+                git_dir = git_dir.resolve()
+            except OSError:
+                return _GIT_FALLBACK
+            if not (git_dir.is_dir() and (git_dir / 'HEAD').is_file()):
+                return _GIT_FALLBACK
+            common = _resolve_git_common_from_dir(git_dir)
+            return (cur, common) if common is not None else _GIT_FALLBACK
+        return _GIT_FALLBACK
+    return _GIT_NOT_REPO
+
+
+def _git_common_dir_checked(path: Path) -> tuple[str | None, str | None]:
+    """返回 ``(规范化 common dir, 执行错误)``；正常不在仓库里返回 ``(None, None)``。
+
+    将「不在仓库里」与「外部 git 超时/不可用」分开，避免把超时误报成「目录不在 git 仓库里」。
+    """
+    discovered = _discover_git_dirs(path)
+    if discovered == _GIT_NOT_REPO:
+        return None, None
+    if isinstance(discovered, tuple):
+        _, common = discovered
+        return os.path.normcase(str(common)), None
+    try:
+        proc = subprocess.run(
+            ['git', '-C', str(path), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            capture_output=True, text=True, check=False, timeout=GIT_REV_PARSE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None, f"git rev-parse --git-common-dir 超时（>{GIT_REV_PARSE_TIMEOUT_S}s），请稍后重试"
+    except OSError as exc:
+        return None, f"执行 git 失败：{exc}"
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or not out:
+        return None, None
+    return os.path.normcase(str(Path(out).resolve())), None
+
+
 def _git_common_dir(path: Path) -> str | None:
     """``path`` 所在 git 仓库的 common dir（规范化后），不在仓库里或没有 git 时返回 ``None``。
 
     同一仓库的主树与各 worktree 返回同一个值，因此可以用来判断「是不是同一个仓库」。
     """
-    try:
-        proc = subprocess.run(
-            ['git', '-C', str(path), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-            capture_output=True, text=True, check=False, timeout=15)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    out = proc.stdout.strip()
-    if proc.returncode != 0 or not out:
-        return None
-    return os.path.normcase(str(Path(out).resolve()))
+    common, _ = _git_common_dir_checked(path)
+    return common
 
 
 def spawn_cwd_problem(raw: str, workspace_cwd: str) -> tuple[str, str | None]:
@@ -6995,11 +7102,15 @@ def spawn_cwd_problem(raw: str, workspace_cwd: str) -> tuple[str, str | None]:
     resolved = str(target.resolve())
     if not Path(resolved).is_dir():
         return resolved, f"--cwd 不是一个存在的目录：{resolved}"
-    mine = _git_common_dir(Path(workspace_cwd))
+    mine, mine_err = _git_common_dir_checked(Path(workspace_cwd))
+    if mine_err is not None:
+        return resolved, f"校验发起方 workspace 的 git 仓库失败（{workspace_cwd}）：{mine_err}"
     if mine is None:
         return resolved, (f"--cwd 只允许发起方所在 git 仓库内的目录，"
                           f"而发起方的 workspace 目录不在 git 仓库里：{workspace_cwd}")
-    theirs = _git_common_dir(Path(resolved))
+    theirs, theirs_err = _git_common_dir_checked(Path(resolved))
+    if theirs_err is not None:
+        return resolved, f"校验 --cwd 的 git 仓库失败（{resolved}）：{theirs_err}"
     if theirs != mine:
         return resolved, (f"--cwd 必须与发起方同属一个 git 仓库（主树或它的 worktree）。\n"
                           f"  发起方：{workspace_cwd}（git common dir {mine}）\n"
@@ -7043,9 +7154,21 @@ def _dir_lock(lock: Path, wait_s: float) -> Iterator[bool]:
 
 
 def git_toplevel(directory: str) -> tuple[str, str | None]:
-    """``directory`` 所在的 git 根（``git rev-parse --show-toplevel`` 的原样输出）。返回 (根, 失败原因)。"""
-    proc = subprocess.run(['git', '-C', directory, 'rev-parse', '--show-toplevel'],
-                          capture_output=True, text=True, check=False, timeout=15)
+    """``directory`` 所在的 git 根（与 ``git rev-parse --show-toplevel`` 同形）。返回 (根, 失败原因)。"""
+    discovered = _discover_git_dirs(Path(directory))
+    if discovered == _GIT_NOT_REPO:
+        return '', f"不在 git 仓库里：{directory}"
+    if isinstance(discovered, tuple):
+        toplevel, _ = discovered
+        return str(toplevel).replace('\\', '/'), None
+    try:
+        proc = subprocess.run(['git', '-C', directory, 'rev-parse', '--show-toplevel'],
+                              capture_output=True, text=True, check=False,
+                              timeout=GIT_REV_PARSE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return '', f"git rev-parse --show-toplevel 超时（>{GIT_REV_PARSE_TIMEOUT_S}s），请稍后重试"
+    except OSError as exc:
+        return '', f"执行 git 失败：{exc}"
     root = proc.stdout.strip()
     if proc.returncode != 0 or not root:
         return '', proc.stderr.strip() or f"git 退出码 {proc.returncode}"

@@ -3811,5 +3811,69 @@ class TestAntigravityIdentity(Base):
         self.assertEqual(meta['harness'], 'agy')
 
 
+class TestGitDiscovery(Base):
+    """纯 Python git 根与 common-dir 解析（零外进程开销）及超时回退保护。"""
+
+    def _make_repo_and_worktree(self) -> tuple[Path, Path]:
+        repo = self.tmp / 'repo'
+        (repo / '.git' / 'worktrees' / 'wt1').mkdir(parents=True)
+        (repo / '.git' / 'HEAD').write_text('ref: refs/heads/main\n', encoding='utf-8')
+        wt_git_dir = repo / '.git' / 'worktrees' / 'wt1'
+        (wt_git_dir / 'HEAD').write_text('ref: refs/heads/feat\n', encoding='utf-8')
+        (wt_git_dir / 'commondir').write_text('../..\n', encoding='utf-8')
+        wt = self.tmp / 'wt1'
+        wt.mkdir()
+        (wt / '.git').write_text(f"gitdir: {wt_git_dir.as_posix()}\n", encoding='utf-8')
+        return repo, wt
+
+    def test_main_repo_and_worktree_resolve_without_spawning_git(self) -> None:
+        from unittest import mock
+        repo, wt = self._make_repo_and_worktree()
+        nested_repo = repo / 'a' / 'b'
+        nested_wt = wt / 'sub'
+        nested_repo.mkdir(parents=True)
+        nested_wt.mkdir(parents=True)
+
+        with mock.patch.object(an.subprocess, 'run', side_effect=AssertionError('不应启动外部 git 进程')):
+            root, err = an.git_toplevel(str(nested_repo))
+            self.assertIsNone(err)
+            self.assertEqual(root, str(repo.resolve()).replace('\\', '/'))
+
+            wt_root, wt_err = an.git_toplevel(str(nested_wt))
+            self.assertIsNone(wt_err)
+            self.assertEqual(wt_root, str(wt.resolve()).replace('\\', '/'))
+
+            self.assertEqual(an._git_common_dir(nested_repo), an._git_common_dir(nested_wt))
+            resolved, problem = an.spawn_cwd_problem(str(nested_wt), str(repo))
+            self.assertIsNone(problem)
+            self.assertEqual(resolved, str(nested_wt.resolve()))
+
+    def test_non_repo_resolves_without_spawning_git(self) -> None:
+        from unittest import mock
+        plain = self.tmp / 'plain'
+        plain.mkdir()
+        with mock.patch.object(an.subprocess, 'run', side_effect=AssertionError('不应启动外部 git 进程')):
+            root, err = an.git_toplevel(str(plain))
+            self.assertEqual(root, '')
+            self.assertIsNotNone(err)
+            self.assertIsNone(an._git_common_dir(plain))
+
+    def test_fallback_timeout_returns_clean_error_instead_of_traceback_or_false_non_repo(self) -> None:
+        from unittest import mock
+        repo, wt = self._make_repo_and_worktree()
+        timeout_exc = an.subprocess.TimeoutExpired(cmd=['git'], timeout=30)
+        with mock.patch.dict(os.environ, {'GIT_DIR': str(repo / '.git')}), \
+                mock.patch.object(an.subprocess, 'run', side_effect=timeout_exc):
+            root, err = an.git_toplevel(str(repo))
+            self.assertEqual(root, '')
+            self.assertIsNotNone(err)
+            self.assertIn('超时', err or '')
+
+            _, problem = an.spawn_cwd_problem(str(wt), str(repo))
+            self.assertIsNotNone(problem)
+            self.assertIn('超时', problem or '')
+            self.assertNotIn('不在 git 仓库里', problem or '')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
