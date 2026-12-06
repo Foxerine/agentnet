@@ -1019,6 +1019,15 @@ def workspace_slug(cwd: Path | None = None) -> str:
     return f"{name}-{digest}"
 
 
+HARNESS_SESSION_ENVS = (
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_SESSION_ID',
+    'OPENCODE_SESSION_ID',
+    'ANTIGRAVITY_CONVERSATION_ID',
+)
+IDENTITY_ENVS = ('AGENTNET_ID', *HARNESS_SESSION_ENVS)
+
+
 def resolve_kind() -> str:
     """harness 类型。``AI_AGENT`` 形如 ``claude-code_2-1-223_agent``，取首段。"""
     raw = os.environ.get('AI_AGENT', '')
@@ -1026,11 +1035,17 @@ def resolve_kind() -> str:
         return raw.split('_', 1)[0]
     if os.environ.get('CLAUDECODE'):
         return 'claude-code'
+    if os.environ.get('ANTIGRAVITY_AGENT') or os.environ.get('ANTIGRAVITY_CONVERSATION_ID'):
+        return 'agy'
     return 'unknown'
 
 
 def resolve_harness() -> str | None:
-    return os.environ.get('AI_AGENT') or None
+    if raw := os.environ.get('AI_AGENT'):
+        return raw
+    if os.environ.get('ANTIGRAVITY_AGENT') or os.environ.get('ANTIGRAVITY_CONVERSATION_ID'):
+        return 'agy'
+    return None
 
 
 def _fallback_id_path(ws: str) -> Path:
@@ -1043,10 +1058,10 @@ def resolve_agent_id(ws: str) -> str:
 
     ① ``AGENTNET_ID``（显式覆盖，供 run 包装器用）
     ② ``CLAUDE_CODE_SESSION_ID``（Claude Code，每次 Bash 调用都可见）
-    ③ ``CODEX_SESSION_ID`` / ``OPENCODE_SESSION_ID``（其它 harness，P7 校准）
+    ③ ``CODEX_SESSION_ID`` / ``OPENCODE_SESSION_ID`` / ``ANTIGRAVITY_CONVERSATION_ID``（其它 harness）
     ④ 兜底：按 (workspace, ppid) 派生并持久化
     """
-    # 🔴🔴 **冒充守卫**（2026-09-18 实测事故后加）：**一个进程不可能既是 Claude 又是 Codex。**
+    # 🔴🔴 **冒充守卫**（2026-09-18 实测事故后加）：**一个进程不可能同时属于两个 harness。**
     # 两个 harness 的 session 变量同时出现 ⇒ 其中一个必然是**从父进程继承来的**，
     # 而继承来的那个会让本进程**冒充拉起方的身份**。
     #
@@ -1058,22 +1073,21 @@ def resolve_agent_id(ws: str) -> str:
     # ⭐ **为什么守卫必须在【这里】、⛔ 不能只在 `build_child_env`**：
     # 剥环境变量只保护 `agentnet spawn` 那一条路；**任何手工拉起都绕过它**。
     # 而身份解析是**所有路径的必经之处** —— 同「守卫要放在失误发生的地方」。
-    claude_sid = (os.environ.get('CLAUDE_CODE_SESSION_ID') or '').strip()
-    other_sid = next((v for v in ((os.environ.get('CODEX_SESSION_ID') or '').strip(),
-                                  (os.environ.get('OPENCODE_SESSION_ID') or '').strip()) if v), '')
+    present = [(var, (os.environ.get(var) or '').strip()) for var in HARNESS_SESSION_ENVS]
+    present = [(var, val) for var, val in present if val]
     explicit = (os.environ.get('AGENTNET_ID') or '').strip()
-    if claude_sid and other_sid and not explicit:
+    if len(present) >= 2 and not explicit:
+        listing = '  '.join(f"{var} = {val[:8]}…" for var, val in present)
         _die(
-            "🔴 身份自相矛盾：环境里**同时**有 `CLAUDE_CODE_SESSION_ID` 与另一个 harness 的"
-            " session id。\n"
-            "  一个进程不可能既是 Claude 又是 Codex ⇒ 其中一个是**从父进程继承来的**，\n"
+            "🔴 身份自相矛盾：环境里**同时**有多个 harness 的 session id。\n"
+            "  一个进程不可能同时属于两个 harness ⇒ 其中一个是**从父进程继承来的**，\n"
             "  照它解析会让本进程**冒充拉起方**，并改写拉起方的登记（实测发生过）。\n"
-            f"  CLAUDE_CODE_SESSION_ID = {claude_sid[:8]}…  另一个 = {other_sid[:8]}…\n"
+            f"  {listing}\n"
             "  ✅ 正解二选一：\n"
             "     · 经 `agentnet spawn` 拉起（它会剥掉继承标记）；\n"
             "     · 手工拉起时**先清掉不属于你的那个**，或显式设 `AGENTNET_ID=<你的 id>`。"
         )
-    for var in ('AGENTNET_ID', 'CLAUDE_CODE_SESSION_ID', 'CODEX_SESSION_ID', 'OPENCODE_SESSION_ID'):
+    for var in IDENTITY_ENVS:
         value = os.environ.get(var)
         if value:
             return value.strip()
@@ -1711,9 +1725,7 @@ def session_is_disabled(ctx: Ctx) -> bool:
     ``agentnet register``（见 :func:`readmit_session`）。
     """
     enabled = new_sessions_enabled()
-    if not enabled and not any((os.environ.get(key) or '').strip() for key in (
-            'AGENTNET_ID', 'CLAUDE_CODE_SESSION_ID', 'CODEX_SESSION_ID',
-            'OPENCODE_SESSION_ID')) and not _fallback_id_path(ctx.slug).exists():
+    if not enabled and not any((os.environ.get(key) or '').strip() for key in IDENTITY_ENVS) and not _fallback_id_path(ctx.slug).exists():
         return True  # 没有稳定身份时不能为了拒绝准入反而创建兜底 workspace
     excluded = exclusion_marker(ctx.agent_id)
     if excluded.exists():
@@ -6437,6 +6449,12 @@ INHERITED_MARKERS_TO_DROP = (
     'CLAUDE_CODE_CHILD_SESSION',
     'CLAUDE_PID',
     'CLAUDE_CODE_SESSION_ID',
+    'CODEX_SESSION_ID',
+    'OPENCODE_SESSION_ID',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_AGENT',
+    'ANTIGRAVITY_TRAJECTORY_ID',
+    'ANTIGRAVITY_SOURCE_METADATA',
     # 🔴 `AGENTNET_PID` 必须同样摘掉（2026-09-18 随它一起加入）：它指向
     # **拉起方那一层**的生命周期持有者；若被孙实例继承，孙子会把**祖父的 pid**
     # 登记成自己的 ⇒ `kill` 孙子会去杀祖父。⭐ 与 `CLAUDE_PID` 是同一个陷阱，
@@ -8098,23 +8116,29 @@ def cmd_hook(args: argparse.Namespace) -> None:
 
     if not isinstance(payload, dict):
         payload = {}
-    if payload.get('agent_id'):
+    if payload.get('agent_id') or payload.get('is_subagent') or payload.get('isSubagent'):
         return  # 子 agent / 队友的钩子：SessionStart 和 Stop 都不应操作父会话
     # 只带 agent_type、没有 agent_id 的是用 `--agent` 启动的主会话（见 Claude Code 钩子文档）。
     # SessionStart 维持原行为不自动接入；Stop 照常投递——它若已手动注册，就靠这里每回合收信。
     if args.event == 'session-start' and payload.get('agent_type'):
         return
 
-    # Claude Code 的钩子 payload 是 session_id 的可靠来源；不要求 shell 恰好导出它。
+    # 钩子 payload 是会话 id 的可靠来源：Claude Code 传 `session_id`，Antigravity 传 `conversationId`。
     # AGENTNET_ID 仍优先（run 包装器用它把预注册身份传给子进程）。
     previous_sid = os.environ.get('CLAUDE_CODE_SESSION_ID')
+    previous_agy_sid = os.environ.get('ANTIGRAVITY_CONVERSATION_ID')
     previous_id = os.environ.get('AGENTNET_ID')
     sid = payload.get('session_id')
+    agy_sid = payload.get('conversationId')
     if isinstance(sid, str) and sid.strip():
         os.environ['CLAUDE_CODE_SESSION_ID'] = sid.strip()
         if not (previous_id or '').strip():
             # 已知这是 Claude 钩子；其它 harness 的继承变量不能覆盖 payload 身份。
             os.environ['AGENTNET_ID'] = sid.strip()
+    elif isinstance(agy_sid, str) and agy_sid.strip():
+        os.environ['ANTIGRAVITY_CONVERSATION_ID'] = agy_sid.strip()
+        if not (previous_id or '').strip():
+            os.environ['AGENTNET_ID'] = agy_sid.strip()
     try:
         ctx = Ctx()
         if session_is_disabled(ctx):
@@ -8129,6 +8153,10 @@ def cmd_hook(args: argparse.Namespace) -> None:
             os.environ.pop('CLAUDE_CODE_SESSION_ID', None)
         else:
             os.environ['CLAUDE_CODE_SESSION_ID'] = previous_sid
+        if previous_agy_sid is None:
+            os.environ.pop('ANTIGRAVITY_CONVERSATION_ID', None)
+        else:
+            os.environ['ANTIGRAVITY_CONVERSATION_ID'] = previous_agy_sid
         if previous_id is None:
             os.environ.pop('AGENTNET_ID', None)
         else:

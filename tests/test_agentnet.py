@@ -3744,5 +3744,72 @@ class TestKilledSessionIsNotResurrected(Base):
         self.assertIn('"block"', self.stop_hook_output())
 
 
+class TestAntigravityIdentity(Base):
+    """Antigravity (agy) 原生身份、冒充守卫、环境摘除与钩子入口。"""
+
+    def _clean_env(self, **extra: str) -> dict[str, str]:
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith(('AGENTNET_', 'CLAUDE', 'CODEX_', 'OPENCODE_', 'AI_AGENT', 'ANTIGRAVITY_'))
+        }
+        env['AGENTNET_ROOT'] = str(_ROOT)
+        env.update(extra)
+        return env
+
+    def test_resolves_antigravity_conversation_id_and_kind(self) -> None:
+        from unittest import mock
+        cid = '12345678-aaaa-4000-8000-000000000009'
+        with mock.patch.dict(os.environ, self._clean_env(
+                ANTIGRAVITY_AGENT='1', ANTIGRAVITY_CONVERSATION_ID=cid), clear=True):
+            self.assertEqual(an.resolve_agent_id('ws-test'), cid)
+            self.assertEqual(an.resolve_kind(), 'agy')
+            self.assertEqual(an.resolve_harness(), 'agy')
+
+    def test_impersonation_guard_blocks_claude_plus_antigravity(self) -> None:
+        from unittest import mock
+        with mock.patch.dict(os.environ, self._clean_env(
+                CLAUDE_CODE_SESSION_ID='claude-11111111',
+                ANTIGRAVITY_CONVERSATION_ID='agy-22222222'), clear=True):
+            with self.assertRaises(SystemExit):
+                an.resolve_agent_id('ws-test')
+
+    def test_build_child_env_drops_antigravity_markers(self) -> None:
+        base = {
+            'PATH': 'x',
+            'ANTIGRAVITY_CONVERSATION_ID': 'parent-conv',
+            'ANTIGRAVITY_AGENT': '1',
+            'ANTIGRAVITY_TRAJECTORY_ID': 'parent-traj',
+            'ANTIGRAVITY_SOURCE_METADATA': '{}',
+            'CODEX_SESSION_ID': 'parent-codex',
+        }
+        child = an.build_child_env(base, 'child-id-1234', 'review', {'AGENTNET_ROLE': 'reviewer'})
+        self.assertEqual(child['AGENTNET_ID'], 'child-id-1234')
+        self.assertEqual(child['AGENTNET_ROLE'], 'reviewer')
+        for marker in ('ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_AGENT',
+                       'ANTIGRAVITY_TRAJECTORY_ID', 'ANTIGRAVITY_SOURCE_METADATA',
+                       'CODEX_SESSION_ID'):
+            self.assertNotIn(marker, child)
+
+    def test_hook_session_start_accepts_antigravity_conversation_id(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+        cid = '87654321-bbbb-4000-8000-000000000008'
+        payload = json.dumps({'conversationId': cid, 'cwd': str(self.tmp)})
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self._clean_env(ANTIGRAVITY_AGENT='1'), clear=True):
+            with mock.patch.object(sys, 'stdin', io.StringIO(payload)):
+                with contextlib.redirect_stdout(out):
+                    an.cmd_hook(argparse.Namespace(event='session-start'))
+            self.assertNotIn('CLAUDE_CODE_SESSION_ID', os.environ)
+            self.assertNotIn('ANTIGRAVITY_CONVERSATION_ID', os.environ)
+        data = json.loads(out.getvalue())
+        self.assertIn(cid[:8], data['hookSpecificOutput']['additionalContext'])
+        info_path = an.WORKSPACES_DIR / an.workspace_slug(self.tmp) / 'agents' / cid / 'info.md'
+        meta, _ = an.read_info(info_path)
+        self.assertEqual(meta['kind'], 'agy')
+        self.assertEqual(meta['harness'], 'agy')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

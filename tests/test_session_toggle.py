@@ -32,7 +32,7 @@ class TestSessionToggle(unittest.TestCase):
         self.other.mkdir()
         self.env = {
             key: value for key, value in os.environ.items()
-            if not key.startswith(('AGENTNET_', 'CLAUDE', 'CODEX_', 'OPENCODE_', 'AI_AGENT'))
+            if not key.startswith(('AGENTNET_', 'CLAUDE', 'CODEX_', 'OPENCODE_', 'AI_AGENT', 'ANTIGRAVITY_'))
         }
         self.env.update(AGENTNET_ROOT=str(self.root), PYTHONUTF8='1')
 
