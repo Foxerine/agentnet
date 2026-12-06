@@ -5476,6 +5476,8 @@ def poll_loop(args: argparse.Namespace, *, stream: bool) -> None:
             # 只是一次 exists() 检查，代价可忽略。
             if process_console_queue(ctx, ctx.agent_id):
                 refresh_dashboard_data()
+            if process_spawn_queue():
+                refresh_dashboard_data()
 
             pending = inbox_letters(ctx, ctx.agent_id)
             if pending:
@@ -6922,6 +6924,235 @@ def script_path() -> str:
     return str(Path(__file__).resolve())
 
 
+SPAWN_QUEUE_DIR = 'spawn-queue'
+SPAWN_RELAY_WAIT_S = 10.0
+SPAWN_RELAY_POLL_S = 0.15
+
+
+def on_isolated_windows_desktop() -> str | None:
+    """若当前运行在 Windows 非 ``Default`` 隔离桌面，返回桌面名；否则返回 ``None``。"""
+    desktop = current_windows_desktop()
+    if desktop is not None and desktop.lower() != 'default':
+        return desktop
+    return None
+
+
+def _build_spawn_child_argv(
+        role_name: str,
+        new_id: str,
+        name: str,
+        workspace_cwd: str,
+        needs_anchor: bool,
+) -> tuple[list[str], str, str, str]:
+    """根据人类维护的 ``config.toml`` 策略组装 ``agentnet run`` 包装后的子进程参数。
+
+    返回 ``(child_argv, launcher_spec, child_kind, permission_mode)``。
+    发起方 ``cmd_spawn`` 与桌面中继 ``process_spawn_queue`` 共用本函数，确保队列只承载角色名等
+    声明式意图，执行端按本地 ``config.toml`` 重新校验与组装命令（杜绝权限棘轮）。
+    """
+    role = Config.role(role_name)
+    launcher_spec = str(role.get('command') or '')
+    if not launcher_spec:
+        _die(f"角色 `{role_name}` 未配置 command：{CONFIG_PATH}")
+    permission_mode = Config.spawn_setting('permission_mode', 'auto')
+    launcher_parts = shlex.split(launcher_spec)
+    launcher_name = Path(launcher_parts[0]).stem.lower()
+    role_env = Config.role_env(role_name)
+    bootstrap = (_BOOTSTRAP_CORE + _BOOTSTRAP_ARM_POLLER
+                 if Config.role_arm_poller(role_name)
+                 else _BOOTSTRAP_CORE + _BOOTSTRAP_NO_POLLER)
+    if role.get('claude_compatible') and len(launcher_parts) == 1:
+        inner = build_claude_argv(
+            resolve_launcher(launcher_parts[0]), bootstrap,
+            new_id, name, permission_mode, Config.role_disallowed_tools(role_name),
+            str(role.get('model') or ''), Config.role_settings(role_name))
+    else:
+        expanded = [
+            part.replace('{prompt}', bootstrap)
+                .replace('{id}', new_id)
+                .replace('{name}', name)
+            for part in Config.role_args(role_name)
+        ]
+        if not expanded:
+            _die(
+                f"角色 `{role_name}` 是 `claude_compatible = false`，但没有配 `args`"
+                f" ⇒ 只会拉起一个**裸交互式**进程：\n"
+                f"  🔴 `--mode background` 下必然失败（无 TTY，实测 `Error: stdin is not"
+                f" a terminal`，登记里留 `pid = 0` 的空壳）；\n"
+                f"  🔴 其它 mode 下起得来，但**收不到引导提示词** ⇒ 它抱着空提示符干等，"
+                f"**任务静默蒸发**。\n"
+                f"  ✅ 请人类在 {CONFIG_PATH} 的 `[roles.{role_name}]` 里补 `args`，"
+                f"占位符 `{{prompt}}` / `{{id}}` / `{{name}}`，例如：\n"
+                f'      args = ["exec", "--ephemeral", "--sandbox", "read-only",'
+                f' "--skip-git-repo-check", "{{prompt}}"]\n'
+                f"  ⚠ 启动形态属于**策略**，⛔ 脚本不替人类硬编码（角色菜单是防权限棘轮的门）。"
+            )
+        inner = launcher_parts + expanded
+
+    child = [sys.executable, script_path(), 'run', '--id', new_id]
+    if role_env:
+        child += ['--role', role_name]
+    if needs_anchor:
+        child += ['--workspace-cwd', workspace_cwd]
+    child += ['--'] + inner
+    return child, launcher_spec, launcher_name, permission_mode
+
+
+def _spawn_queue_dir() -> Path:
+    return ROOT / SPAWN_QUEUE_DIR
+
+
+def _prune_stale_spawn_queue(qdir: Path, max_age_s: float = 600.0) -> None:
+    cutoff = time.time() - max_age_s
+    for p in qdir.glob('*.json'):
+        if '.done.' in p.name or '.claiming-' in p.name or '.cancelled.' in p.name:
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+
+def _execute_spawn_request(req: dict[str, Any]) -> dict[str, Any]:
+    """在正常交互桌面（Default）上按本地 ``config.toml`` 执行一条排队拉起请求。"""
+    try:
+        role_name = str(req.get('role') or '')
+        new_id = str(req.get('new_id') or '')
+        mode = str(req.get('mode') or 'tab')
+        window = str(req.get('window') or 'shared')
+        if window == 'current':
+            window = 'shared'
+        name = str(req.get('name') or '')
+        launch_cwd = str(req.get('launch_cwd') or '')
+        workspace_cwd = str(req.get('workspace_cwd') or '')
+        slug = str(req.get('workspace_slug') or '')
+        if not role_name or not new_id or not name or not launch_cwd or not workspace_cwd or not slug:
+            return {'ok': False, 'error': '中继请求缺少必填字段'}
+        if mode not in ('tab', 'window', 'pane', 'named'):
+            return {'ok': False, 'error': f'桌面中继只接受终端窗口模式，收到 mode={mode}'}
+        if not Path(launch_cwd).is_dir():
+            return {'ok': False, 'error': f'启动目录不存在：{launch_cwd}'}
+        needs_anchor = os.path.normcase(launch_cwd) != os.path.normcase(workspace_cwd)
+        if needs_anchor:
+            resolved, problem = spawn_cwd_problem(launch_cwd, workspace_cwd)
+            if problem:
+                return {'ok': False, 'error': problem}
+            launch_cwd = resolved
+        # 严格按本机人类维护的 config.toml 重新构造命令（不信任队列文件里的任何外部命令）
+        child, _, _, _ = _build_spawn_child_argv(
+            role_name, new_id, name, workspace_cwd, needs_anchor)
+        argv, effective_mode, target_window, notes = build_launch(
+            mode, window, name, launch_cwd, child, slug, allow_focus=False)
+        if effective_mode == 'background':
+            return {'ok': False, 'error': '未找到 wt.exe，无法在桌面打开新终端窗口'}
+        subprocess.Popen(argv, cwd=launch_cwd, close_fds=True, stdin=subprocess.DEVNULL)
+        return {
+            'ok': True,
+            'mode': effective_mode,
+            'window': target_window,
+            'notes': notes,
+            'handled_by_pid': os.getpid(),
+            'at': now().isoformat(),
+        }
+    except SystemExit as exc:
+        return {'ok': False, 'error': f'中继校验拒绝（exit={exc.code}）'}
+    except Exception as exc:  # noqa: BLE001
+        return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+
+
+def process_spawn_queue(verbose: bool = False) -> int:
+    """在正常交互桌面（Default）认领并执行 ``spawn-queue/`` 中的新窗口拉起请求。
+
+    隔离桌面（非 Default，如 ``exebox-*``）的进程直接返回 0，绝不抢单。
+    通过 ``os.rename`` 原子认领保证同一请求最多只开一个窗口。
+    """
+    if on_isolated_windows_desktop() is not None:
+        return 0
+    qdir = _spawn_queue_dir()
+    if not qdir.is_dir():
+        return 0
+    _prune_stale_spawn_queue(qdir)
+    handled = 0
+    for req_path in sorted(qdir.glob('*.json')):
+        fname = req_path.name
+        if '.claiming-' in fname or fname.endswith('.done.json') or fname.endswith('.cancelled.json'):
+            continue
+        req_id = req_path.stem
+        claim_path = qdir / f'{req_id}.claiming-{os.getpid()}.json'
+        try:
+            os.rename(req_path, claim_path)
+        except OSError:
+            continue
+        done_path = qdir / f'{req_id}.done.json'
+        try:
+            req = json.loads(read_text_with_retry(claim_path))
+            if not isinstance(req, dict):
+                result: dict[str, Any] = {'ok': False, 'error': '请求 JSON 不是对象'}
+            else:
+                result = _execute_spawn_request(req)
+            _atomic_write(done_path, json.dumps(result, ensure_ascii=False))
+            handled += 1
+            if verbose:
+                tag = 'OK' if result.get('ok') else 'FAIL'
+                rid = str(req.get('new_id') or '?')[:8] if isinstance(req, dict) else '?'
+                who = str(req.get('spawned_by') or '?')[:8] if isinstance(req, dict) else '?'
+                detail = (f"mode={result.get('mode')} window={result.get('window') or '-'}"
+                          if result.get('ok') else str(result.get('error') or ''))
+                print(f"[RELAY {tag}] from={who} -> {rid} ({detail})", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            with contextlib.suppress(OSError):
+                _atomic_write(done_path, json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
+        finally:
+            with contextlib.suppress(OSError):
+                claim_path.unlink(missing_ok=True)
+    return handled
+
+
+def _relay_spawn_via_desktop(req: dict[str, Any]) -> tuple[dict[str, Any] | None, bool]:
+    """将拉起请求写入 ``spawn-queue/`` 并等待 Default 桌面执行器回执。
+
+    返回 ``(receipt_or_none, was_claimed)``：
+    - 收到回执 ⇒ ``(receipt, True)``；
+    - 超时且成功抢回未认领请求 ⇒ ``(None, False)``（调用方可安全回滚空壳）；
+    - 超时但已被某执行器认领 ⇒ 宽限复查后返回 ``(receipt_or_none, True)``。
+    """
+    qdir = _spawn_queue_dir()
+    qdir.mkdir(parents=True, exist_ok=True)
+    req_id = str(req['req_id'])
+    req_path = qdir / f'{req_id}.json'
+    done_path = qdir / f'{req_id}.done.json'
+    _atomic_write(req_path, json.dumps(req, ensure_ascii=False))
+
+    def _wait_done(limit_s: float) -> dict[str, Any] | None:
+        deadline = time.monotonic() + limit_s
+        while time.monotonic() < deadline:
+            if done_path.is_file():
+                try:
+                    data = json.loads(read_text_with_retry(done_path))
+                except (OSError, ValueError):
+                    time.sleep(SPAWN_RELAY_POLL_S)
+                    continue
+                with contextlib.suppress(OSError):
+                    done_path.unlink(missing_ok=True)
+                return data if isinstance(data, dict) else {'ok': False, 'error': '回执格式损坏'}
+            time.sleep(SPAWN_RELAY_POLL_S)
+        return None
+
+    receipt = _wait_done(SPAWN_RELAY_WAIT_S)
+    if receipt is not None:
+        return receipt, True
+    # 超时：尝试原子抢回请求文件，避免事后延迟拉起一个已回滚的实例
+    cancel_path = qdir / f'{req_id}.cancelled.json'
+    try:
+        os.rename(req_path, cancel_path)
+    except OSError:
+        # 已被某执行器抢先认领：给 3 秒宽限拿回执
+        return _wait_done(3.0), True
+    with contextlib.suppress(OSError):
+        cancel_path.unlink(missing_ok=True)
+    return None, False
+
+
 def build_launch(
         mode: str,
         window: str | None,
@@ -6946,24 +7177,8 @@ def build_launch(
     if mode == 'foreground':
         return child, 'foreground', '', notes
 
-    desktop = current_windows_desktop()
-    non_default_desktop = desktop is not None and desktop.lower() != 'default'
-    if non_default_desktop and mode in ('tab', 'window', 'pane', 'named'):
-        _die(
-            f"当前进程运行在隔离 Windows 桌面 `{desktop}`（非交互桌面 Default），"
-            f"在此桌面下调用 `wt.exe`（--mode {mode}）会静默退出且不会启动子进程（留下 pid = 0 空壳）。\n"
-            f"  ✅ 合规做法二选一：\n"
-            f"     1. 改用 `--mode foreground`，并由当前 harness 的长驻后台 / daemon 原语托管本命令；\n"
-            f"     2. 若需要可见的 Windows Terminal 窗口/页签，请由用户或普通交互桌面上的实例执行 `agentnet spawn`。"
-        )
-
     effective = mode
-    if mode == 'background' and non_default_desktop:
-        notes.append(
-            f"当前位于隔离桌面 `{desktop}`：独立后台子进程可能在 shell 命令退出时被宿主回收；"
-            f"若出现 `pid = 0`，请改用 `--mode foreground` 配合宿主长驻后台 / daemon 原语"
-        )
-    elif mode != 'background' and not shutil.which('wt'):
+    if mode != 'background' and not shutil.which('wt'):
         effective = 'background'
         notes.append('未找到 wt.exe —— 降级为 background（无可见终端）')
     elif mode in ('tab', 'pane') and not in_windows_terminal():
@@ -7575,82 +7790,35 @@ def cmd_spawn(args: argparse.Namespace) -> None:
             _die(grant_problem)
         print(f"[OK] 已把 {launch_cwd} 所在的 git 根登记进 {trusted_dirs[0]} 的 {trusted_dirs[1]}")
 
-    child_kind = launcher_name
-    # 🔴 引导提示词按「这个 harness 挂收信器有没有用」分档（2026-09-18，见
-    # `Config.role_arm_poller` 的 docstring）——⛔ 两条分支共用这一个值，
-    # 免得又出现「只改到一条路」（本仓当天已踩过两次）。
-    bootstrap = (_BOOTSTRAP_CORE + _BOOTSTRAP_ARM_POLLER
-                 if Config.role_arm_poller(role_name)
-                 else _BOOTSTRAP_CORE + _BOOTSTRAP_NO_POLLER)
-    if role.get('claude_compatible') and len(launcher_parts) == 1:
-        # 位置参数 = 首条用户消息，负责"第一推动"：没有它，新会话只会抱着空提示符干等。
-        # 只放一句引导而不是任务全文——任务走收件箱这条**唯一**通道，不受命令行长度限制。
-        inner = build_claude_argv(
-            resolve_launcher(launcher_parts[0]), bootstrap,
-            new_id, name, permission_mode, Config.role_disallowed_tools(role_name),
-            str(role.get('model') or ''), Config.role_settings(role_name))
+    child, launcher_spec, child_kind, permission_mode = _build_spawn_child_argv(
+        role_name, new_id, name, ctx.workspace_cwd, needs_anchor)
+
+    isolated_desktop = on_isolated_windows_desktop()
+    via_desktop_relay = (
+        isolated_desktop is not None
+        and args.mode in ('tab', 'window', 'pane', 'named')
+    )
+
+    if via_desktop_relay:
+        argv: list[str] = []
+        effective_mode = args.mode
+        target_window = args.window or 'shared'
+        notes = [f'当前运行在隔离桌面 `{isolated_desktop}`，将经 `spawn-queue` 由交互桌面（Default）中继在新 Windows Terminal 窗口拉起']
     else:
-        # 其它 harness：没有 --session-id 这类身份开关，只能靠环境变量注入身份。
-        #
-        # 🔴 **但身份不是唯一要管的事**（2026-09-18 实测订正）：此处**原来只有这一行**
-        # `inner = launcher_parts`，于是 argv 就是 `['codex']` 一个词 ——
-        # **引导提示词与"交互/非交互"的选择一起丢了**，后果见 `Config.role_args` 的 docstring
-        # （抱着空提示符干等 / background 下 `Error: stdin is not a terminal` + `pid = 0`）。
-        # ⇒ 启动形态由人类在 `[roles.*].args` 里给，脚本只展开占位符。
-        expanded = [
-            part.replace('{prompt}', bootstrap)
-                .replace('{id}', new_id)
-                .replace('{name}', name)
-            for part in Config.role_args(role_name)
-        ]
-        if not expanded:
-            # 🔴 **响亮失败，⛔ 不要静默拉起一个注定干等的实例。**
-            # 交互式 TUI 在 background 下必然死于缺 TTY；在 tab/window 下起得来，
-            # 但**没有引导提示词**⇒ 它不知道自己有任务 ⇒ 任务静默蒸发。
-            # 两种都是"看起来拉起成功了"，⭐ 而那正是最贵的失败形态。
-            _die(
-                f"角色 `{role_name}` 是 `claude_compatible = false`，但没有配 `args`"
-                f" ⇒ 只会拉起一个**裸交互式**进程：\n"
-                f"  🔴 `--mode background` 下必然失败（无 TTY，实测 `Error: stdin is not"
-                f" a terminal`，登记里留 `pid = 0` 的空壳）；\n"
-                f"  🔴 其它 mode 下起得来，但**收不到引导提示词** ⇒ 它抱着空提示符干等，"
-                f"**任务静默蒸发**。\n"
-                f"  ✅ 请人类在 {CONFIG_PATH} 的 `[roles.{role_name}]` 里补 `args`，"
-                f"占位符 `{{prompt}}` / `{{id}}` / `{{name}}`，例如：\n"
-                f'      args = ["exec", "--ephemeral", "--sandbox", "read-only",'
-                f' "--skip-git-repo-check", "{{prompt}}"]\n'
-                f"  ⚠ 启动形态属于**策略**，⛔ 脚本不替人类硬编码（角色菜单是防权限棘轮的门）。"
-            )
-        inner = launcher_parts + expanded
-
-    # **一律包一层 `agentnet run`**，即使不需要注入 env。
-    #
-    # 此前只在有 role_env 时才包（`peer` 因此是裸起 claude）。但这一层还有个更普遍的
-    # 用途：**翻译退出码**。`agentnet kill` 用 `taskkill /F` 终止目标，那给出退出码
-    # **1**；而 Windows Terminal 的 `closeOnExit: graceful` 只在退出码为 0 时关标签页
-    # ——于是被杀掉的 agent 会留下一个死掉的分页不肯关闭（用户报告）。
-    # `wt` 没有单次调用级的 closeOnExit 覆盖（只能配在 profile 里，已查证），
-    # 所以唯一的着手点就是让分页里的顶层进程自己退出 0。
-    #
-    # 代价是每个实例多一个 Python 进程（只等子进程，开销很小），换来链路上有
-    # **一个我们控制的点**可以做生命周期翻译。
-    child = [sys.executable, script_path(), 'run', '--id', new_id]
-    if role_env:
-        child += ['--role', role_name]
-    if needs_anchor:
-        child += ['--workspace-cwd', ctx.workspace_cwd]
-    child += ['--'] + inner
-
-    argv, effective_mode, target_window, notes = build_launch(
-        args.mode, args.window, name, launch_cwd, child, ctx.slug,
-        allow_focus=not args.dry_run)
+        argv, effective_mode, target_window, notes = build_launch(
+            args.mode, args.window, name, launch_cwd, child, ctx.slug,
+            allow_focus=not args.dry_run)
 
     if args.dry_run:
-        print(f"[DRY-RUN] mode={effective_mode}  window={target_window or '-'}  new_id={new_id}")
+        relay_tag = ' (via desktop relay: spawn-queue)' if via_desktop_relay else ''
+        print(f"[DRY-RUN] mode={effective_mode}{relay_tag}  window={target_window or '-'}  new_id={new_id}")
         for note in notes:
-            print(f"  降级: {note}")
+            print(f"  说明: {note}")
         print(f"  cwd : {launch_cwd}")
-        print(f"  argv: {argv}")
+        if via_desktop_relay:
+            print(f"  child: {child}")
+        else:
+            print(f"  argv: {argv}")
         return
 
     # 后端预检可能耗时；在写预约记录前重新检查，避免预检期间 disable 被绕过。
@@ -7712,7 +7880,44 @@ def cmd_spawn(args: argparse.Namespace) -> None:
     if reminder_id is not None:
         activate_reminder(ctx, ctx.agent_id, reminder_id)
 
-    if effective_mode == 'foreground':
+    if via_desktop_relay:
+        req = {
+            'req_id': f"{now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}",
+            'new_id': new_id,
+            'role': role_name,
+            'mode': args.mode,
+            'window': args.window or 'shared',
+            'name': name,
+            'launch_cwd': launch_cwd,
+            'workspace_cwd': ctx.workspace_cwd,
+            'workspace_slug': ctx.slug,
+            'spawned_by': ctx.agent_id,
+            'created_at': now().isoformat(),
+        }
+        receipt, was_claimed = _relay_spawn_via_desktop(req)
+        if receipt is None:
+            if not was_claimed:
+                _mute_reminders_to(ctx, new_id)
+                shutil.rmtree(home, ignore_errors=True)
+                _die(
+                    f"当前进程运行在隔离桌面 `{isolated_desktop}`，无法直接打开可见终端窗口；"
+                    f"已向桌面队列（`spawn-queue/`）投递并等待 {SPAWN_RELAY_WAIT_S:g}s，"
+                    f"但普通桌面（Default）上没有可用的中继执行器（已回滚本次预约，未留 pid=0 空壳）。\n"
+                    f"  ✅ 请在普通 Windows Terminal 中运行一次 `agentnet relay`"
+                    f"（或确保有普通桌面上的实例正在运行 `agentnet poll`），然后重试本次 `agentnet spawn`。"
+                )
+            print(f"[WARN] 桌面中继已认领 {new_id[:8]}，但等待回执超时；请用 `agentnet who` 核实窗口是否已拉起。")
+        elif not receipt.get('ok'):
+            _mute_reminders_to(ctx, new_id)
+            shutil.rmtree(home, ignore_errors=True)
+            _die(f"桌面中继拉起 {new_id[:8]} 失败（已回滚预约）：{receipt.get('error') or '未知错误'}")
+        else:
+            effective_mode = str(receipt.get('mode') or effective_mode)
+            target_window = str(receipt.get('window') or target_window)
+            notes = list(receipt.get('notes') or [])
+            relay_pid = receipt.get('handled_by_pid')
+            notes.append(f'已通过 Default 桌面中继（pid {relay_pid}）在独立 Windows Terminal 窗口拉起')
+    elif effective_mode == 'foreground':
         print(f"[OK] 前台托管拉起 {new_id[:8]}  role={role_name}({launcher_spec})  "
               f"perm={permission_mode}  mode=foreground  name={name}")
         if needs_anchor:
@@ -7722,25 +7927,38 @@ def cmd_spawn(args: argparse.Namespace) -> None:
             print(f"  回执提醒 {reminder_id[:8]}：1h 后首次，一次性"
                   f"（它任何一封回信即销账；`agentnet reminder list` 可查）")
         sys.stdout.flush()
+        run_kwargs: dict[str, Any] = {
+            'cwd': launch_cwd,
+            'close_fds': True,
+            'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.DEVNULL,
+            'stderr': subprocess.DEVNULL,
+            'check': False,
+        }
+        if os.name == 'nt':
+            # 为子进程分配独立的隐形控制台，切断与父进程控制台（CONOUT$）的共享；
+            # 否则交互式 TUI 子实例会直接把界面画进父实例所在的同一个终端窗口，导致多个 TUI 互相覆盖。
+            run_kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
+        else:
+            run_kwargs['start_new_session'] = True
         try:
-            done = subprocess.run(argv, cwd=launch_cwd, close_fds=True,
-                                  stdin=subprocess.DEVNULL, check=False)
+            done = subprocess.run(argv, **run_kwargs)
         except FileNotFoundError as exc:
             _die(f"启动失败（找不到可执行文件）: {argv[0]}\n  {exc}")
         if done.returncode != 0:
             sys.exit(done.returncode)
         return
-
-    try:
-        # 🔴 `stdin=DEVNULL` 不可省（2026-09-18 实测）：不给的话子进程**继承发起方的 stdin**。
-        # 实测 `codex exec` 会打印 `Reading additional input from stdin...` 并**真的去读**
-        # ⇒ 发起方 stdin 里若有任何内容，会被当成**追加提示词注入**给子实例
-        # ——而发起方的 stdin 来自哪里，spawn 这一侧**完全不可控**（管道 / 重定向 / 另一个工具）。
-        # ⭐ 这是"信任边界"问题，⛔ 不是洁癖：拉起方的输入流不该成为子实例的提示词通道。
-        # ⚠ 对 `wt` 那几个 mode 无影响（新终端有自己的控制台，不读父进程 stdin）。
-        subprocess.Popen(argv, cwd=launch_cwd, close_fds=True, stdin=subprocess.DEVNULL)
-    except FileNotFoundError as exc:
-        _die(f"启动失败（找不到可执行文件）: {argv[0]}\n  {exc}")
+    else:
+        try:
+            # 🔴 `stdin=DEVNULL` 不可省（2026-09-18 实测）：不给的话子进程**继承发起方的 stdin**。
+            # 实测 `codex exec` 会打印 `Reading additional input from stdin...` 并**真的去读**
+            # ⇒ 发起方 stdin 里若有任何内容，会被当成**追加提示词注入**给子实例
+            # ——而发起方的 stdin 来自哪里，spawn 这一侧**完全不可控**（管道 / 重定向 / 另一个工具）。
+            # ⭐ 这是"信任边界"问题，⛔ 不是洁癖：拉起方的输入流不该成为子实例的提示词通道。
+            # ⚠ 对 `wt` 那几个 mode 无影响（新终端有自己的控制台，不读父进程 stdin）。
+            subprocess.Popen(argv, cwd=launch_cwd, close_fds=True, stdin=subprocess.DEVNULL)
+        except FileNotFoundError as exc:
+            _die(f"启动失败（找不到可执行文件）: {argv[0]}\n  {exc}")
 
     print(f"[OK] 已拉起 {new_id[:8]}  role={role_name}({launcher_spec})  "
           f"perm={permission_mode}  mode={effective_mode}  name={name}")
@@ -7883,6 +8101,53 @@ def _confirm_unstarted_shell_dead(agent_id: str) -> tuple[bool, str]:
     if live:
         return False, f"检测到仍有活进程引用该实例 id（pid={', '.join(str(p) for p in live)}），不能按空壳清理"
     return True, '未启动空壳（pid=0 且确认无关联活进程）'
+
+
+def _args_relay(p: argparse.ArgumentParser) -> None:
+    p.add_argument('--interval', type=float, default=0.25,
+                   help='扫描 spawn-queue/ 的间隔秒数（默认 0.25）')
+
+
+@command(
+    'relay',
+    '在普通交互桌面（Default）监听 spawn-queue/，为隔离桌面里的实例打开独立终端窗口',
+    'agentnet relay [--interval 0.25]',
+    detail=('在普通 Windows Terminal 窗口运行本命令后，来自隔离桌面（如 `exebox-*`）的 `agentnet spawn` '
+            '请求会被自动认领并按本机 `config.toml` 在新的独立 Windows Terminal 窗口/页签拉起；'
+            '队列只传角色名与工作目录，执行端重新按策略组装命令，杜绝权限棘轮。'
+            '运行在普通桌面上的 `agentnet poll` 也会顺带处理该队列。'),
+    add_args=_args_relay,
+)
+def cmd_relay(args: argparse.Namespace) -> None:
+    isolated = on_isolated_windows_desktop()
+    if isolated is not None:
+        _die(f"`agentnet relay` 必须在普通交互桌面（Default）的终端窗口运行，"
+             f"当前位于隔离桌面 `{isolated}`，无法打开可见终端窗口。")
+    if os.name == 'nt' and not shutil.which('wt'):
+        _die('未找到 wt.exe，无法在桌面打开新的 Windows Terminal 窗口。')
+    qdir = _spawn_queue_dir()
+    qdir.mkdir(parents=True, exist_ok=True)
+    interval = max(0.05, float(args.interval))
+    script_file = Path(__file__).resolve()
+    try:
+        initial_mtime = script_file.stat().st_mtime
+    except OSError:
+        initial_mtime = 0.0
+    print(f"[RELAY] 正在监听 {qdir}（desktop={current_windows_desktop() or 'posix'}, "
+          f"pid={os.getpid()}, interval={interval:g}s）— 按 Ctrl+C 停止", flush=True)
+    try:
+        while True:
+            if initial_mtime:
+                try:
+                    if script_file.stat().st_mtime != initial_mtime:
+                        print("[RELAY] 检测到 agentnet.py 已更新，自动重载...", flush=True)
+                        os.execv(sys.executable, [sys.executable, str(script_file), *sys.argv[1:]])
+                except OSError:
+                    pass
+            process_spawn_queue(verbose=True)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\n[RELAY] 已停止。")
 
 
 def _args_kill(p: argparse.ArgumentParser) -> None:

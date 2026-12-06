@@ -349,6 +349,16 @@ agentnet spawn (--task-file t.md | --task "...") [--role <角色名>] [--mode ta
 **任务信默认给拉起方建 1h 一次性回执提醒**（与 `send` 同规则）：它任何一封回信即销账，否则 1h 后提醒你——实例活着但卡死时不会无声等待。`--no-reminder` 关闭。
 **从 Python Popen(list) 拉起，不经 shell**：文档明载从 PowerShell 拉 wt 会阻塞到新窗口关闭、且 `;` 需转义，走 Popen 两个坑都不成立。
 
+### `relay`
+
+在普通交互桌面（Default）监听 spawn-queue/，为隔离桌面里的实例打开独立终端窗口
+
+```
+agentnet relay [--interval 0.25]
+```
+
+在普通 Windows Terminal 窗口运行本命令后，来自隔离桌面（如 `exebox-*`）的 `agentnet spawn` 请求会被自动认领并按本机 `config.toml` 在新的独立 Windows Terminal 窗口/页签拉起；队列只传角色名与工作目录，执行端重新按策略组装命令，杜绝权限棘轮。运行在普通桌面上的 `agentnet poll` 也会顺带处理该队列。
+
 ### `kill`
 
 终止一个 agent 实例

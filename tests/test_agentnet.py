@@ -3879,32 +3879,84 @@ class TestGitDiscovery(Base):
             self.assertNotIn('不在 git 仓库里', problem or '')
 
 
-    def test_non_default_windows_desktop_blocks_wt_and_allows_foreground(self) -> None:
+    def test_isolated_desktop_spawn_relays_to_default_desktop_window(self) -> None:
+        """隔离桌面（如 exebox-*）下的 spawn 经 spawn-queue 由 Default 桌面执行器打开独立 WT 窗口。"""
+        import contextlib
+        import io
         from unittest import mock
+        self.register(name='agy-caller')
+        ctx = self.ctx()
+        popen_calls: list[list[str]] = []
         real_which = an.shutil.which
-        with mock.patch.object(an, 'current_windows_desktop', lambda: 'exebox-TESTDESKTOP'), \
+
+        def fake_popen(argv: list[str], **kw: object) -> object:
+            popen_calls.append(list(argv))
+            return None
+
+        # 先验证：隔离桌面自身绝不认领队列
+        qdir = an._spawn_queue_dir()
+        qdir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(an, 'current_windows_desktop', lambda: 'exebox-TEST'):
+            self.assertEqual(an.process_spawn_queue(), 0)
+
+        # 按线程 id 区分两个桌面（零 patch 竞态）：主线程=exebox-TEST，relay 线程=Default
+        main_tid = threading.get_ident()
+        fake_desktop = lambda: 'exebox-TEST' if threading.get_ident() == main_tid else 'Default'
+
+        def run_relay_once() -> None:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if an.process_spawn_queue() > 0:
+                    return
+                time.sleep(0.03)
+
+        out = io.StringIO()
+        with mock.patch.object(an, 'current_windows_desktop', fake_desktop), \
                 mock.patch.object(an, 'in_windows_terminal', lambda: True), \
                 mock.patch.object(an.shutil, 'which',
                                   lambda name, *a, **k: 'wt.exe' if name == 'wt'
-                                  else real_which(name, *a, **k)):
-            for mode in ('tab', 'window', 'pane', 'named'):
-                with self.assertRaises(SystemExit):
-                    an.build_launch(
-                        mode=mode, window='shared', title='t', cwd='C:/x',
-                        child=['python', 'agentnet.py', 'run'], slug='ws-1', allow_focus=False)
-            argv, effective, target, notes = an.build_launch(
-                mode='foreground', window='shared', title='t', cwd='C:/x',
-                child=['python', 'agentnet.py', 'run'], slug='ws-1', allow_focus=False)
-            self.assertEqual(effective, 'foreground')
-            self.assertEqual(argv, ['python', 'agentnet.py', 'run'])
-            self.assertEqual(target, '')
-            self.assertEqual(notes, [])
+                                  else real_which(name, *a, **k)), \
+                mock.patch.object(an.subprocess, 'Popen', fake_popen), \
+                mock.patch.object(an.Config, 'role', lambda name: {'command': 'claude', 'claude_compatible': True}), \
+                mock.patch.object(an.Config, 'role_env', lambda name: {}), \
+                mock.patch.object(an.Config, 'role_trusted_dirs', lambda name: None), \
+                mock.patch.object(an.Config, 'role_healthcheck', lambda name: None), \
+                mock.patch.object(an, 'SPAWN_RELAY_WAIT_S', 3.0), \
+                contextlib.redirect_stdout(out):
+            worker = threading.Thread(target=run_relay_once, daemon=True)
+            worker.start()
+            an.cmd_spawn(an.spawn_args(task='review this', mode='tab', name='relayed-child'))
+            worker.join(timeout=5.0)
 
-            _, bg_effective, _, bg_notes = an.build_launch(
-                mode='background', window='shared', title='t', cwd='C:/x',
-                child=['python', 'agentnet.py', 'run'], slug='ws-1', allow_focus=False)
-            self.assertEqual(bg_effective, 'background')
-            self.assertTrue(any('exebox-TESTDESKTOP' in n for n in bg_notes), bg_notes)
+        self.assertEqual(len(popen_calls), 1, out.getvalue())
+        self.assertEqual(popen_calls[0][0], 'wt')
+        self.assertIn('nt', popen_calls[0])
+        self.assertIn('Default 桌面中继', out.getvalue())
+
+    def test_isolated_desktop_spawn_rolls_back_on_relay_timeout(self) -> None:
+        """Default 桌面没有中继执行器时，超时后自动回滚预约目录，不留 pid=0 僵尸壳。"""
+        import contextlib
+        import io
+        from unittest import mock
+        self.register(name='agy-caller')
+        ctx = self.ctx()
+        before = set(p.name for p in ctx.agents_dir.iterdir())
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(an, 'current_windows_desktop', lambda: 'exebox-TEST'), \
+                mock.patch.object(an.Config, 'role', lambda name: {'command': 'claude', 'claude_compatible': True}), \
+                mock.patch.object(an.Config, 'role_env', lambda name: {}), \
+                mock.patch.object(an.Config, 'role_trusted_dirs', lambda name: None), \
+                mock.patch.object(an.Config, 'role_healthcheck', lambda name: None), \
+                mock.patch.object(an, 'SPAWN_RELAY_WAIT_S', 0.25), \
+                mock.patch.object(an, 'SPAWN_RELAY_POLL_S', 0.05), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit):
+                an.cmd_spawn(an.spawn_args(task='review this', mode='window', name='timeout-child'))
+        after = set(p.name for p in ctx.agents_dir.iterdir())
+        self.assertEqual(after, before, '中继超时后必须回滚预约目录，不得残留 pid=0 空壳')
+        self.assertIn('agentnet relay', err.getvalue())
 
     def test_kill_and_archive_force_clean_unstarted_pid0_shell(self) -> None:
         from unittest import mock
@@ -3945,6 +3997,36 @@ class TestGitDiscovery(Base):
         with mock.patch.object(an, '_live_pids_for_agent_id', lambda aid: []):
             an.cmd_archive(an.build_parser().parse_args(['archive', '--force', shell2_id[:8]]))
         self.assertFalse(shell2_dir.exists())
+
+    def test_foreground_spawn_isolates_child_console_from_parent(self) -> None:
+        """--mode foreground 必须把子进程与父终端控制台隔离，防止交互式 TUI 直接画进父窗口。"""
+        import contextlib
+        import io
+        from unittest import mock
+        self.register(name='caller')
+        captured: list[dict[str, object]] = []
+
+        def fake_run(argv: list[str], **kw: object) -> object:
+            captured.append({'argv': argv, **kw})
+            return type('Done', (), {'returncode': 0})()
+
+        with mock.patch.object(an.Config, 'role', lambda name: {'command': 'claude', 'claude_compatible': True}), \
+                mock.patch.object(an.Config, 'role_env', lambda name: {}), \
+                mock.patch.object(an.Config, 'role_trusted_dirs', lambda name: None), \
+                mock.patch.object(an.Config, 'role_healthcheck', lambda name: None), \
+                mock.patch.object(an.subprocess, 'run', fake_run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            an.cmd_spawn(an.spawn_args(task='hello', mode='foreground', name='fg-child'))
+
+        self.assertEqual(len(captured), 1)
+        kw = captured[0]
+        self.assertEqual(kw.get('stdin'), an.subprocess.DEVNULL)
+        self.assertEqual(kw.get('stdout'), an.subprocess.DEVNULL)
+        self.assertEqual(kw.get('stderr'), an.subprocess.DEVNULL)
+        if os.name == 'nt':
+            self.assertEqual(kw.get('creationflags'), an.subprocess.CREATE_NO_WINDOW)
+        else:
+            self.assertIs(kw.get('start_new_session'), True)
 
 
 if __name__ == '__main__':
