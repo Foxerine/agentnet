@@ -354,5 +354,21 @@ class TestSessionToggle(unittest.TestCase):
             process.communicate(timeout=5)
 
 
+    def test_hook_reads_raw_utf8_stdin_without_pythonutf8(self) -> None:
+        env = {k: v for k, v in self.env.items() if k not in ('PYTHONUTF8', 'PYTHONIOENCODING')}
+        payload = json.dumps({
+            'conversationId': OLD,
+            'cwd': str(self.cwd),
+            'lastUserInput': '中文—测试"引号"与反斜杠\\验证',
+        }, ensure_ascii=False).encode('utf-8')
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), 'hook', 'session-start'],
+            input=payload, capture_output=True, env=env, cwd=self.cwd, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace'))
+        data = json.loads(result.stdout.decode('utf-8'))
+        self.assertIn(OLD[:8], data['hookSpecificOutput']['additionalContext'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

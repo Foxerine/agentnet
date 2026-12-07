@@ -11144,7 +11144,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    # Windows 控制台默认 GBK，打印中文会 UnicodeEncodeError；强制 UTF-8。
+    # Windows 控制台默认 GBK：打印中文会 UnicodeEncodeError，而 hook stdin 收到 UTF-8 JSON 时
+    # 按 GBK 解码还会把非 ASCII 末字节与紧邻 `"`/`\` 吞成双字节导致 JSONDecodeError；统一强制 UTF-8。
+    if isinstance(sys.stdin, io.TextIOWrapper):
+        sys.stdin.reconfigure(encoding='utf-8', errors='replace')
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding='utf-8')
