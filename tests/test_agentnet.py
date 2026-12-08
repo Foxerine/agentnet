@@ -4028,6 +4028,40 @@ class TestGitDiscovery(Base):
         else:
             self.assertIs(kw.get('start_new_session'), True)
 
+    def test_console_title_sync_and_claude_title_preservation(self) -> None:
+        from unittest import mock
+        self.assertTrue(an._is_default_shell_title('Windows PowerShell'))
+        self.assertTrue(an._is_default_shell_title(r'C:\WINDOWS\system32\cmd.exe'))
+        self.assertTrue(an._is_default_shell_title(''))
+        self.assertFalse(an._is_default_shell_title('⠐ claude-working'))
+        self.assertFalse(an._is_default_shell_title('agentnet-maintainer'))
+
+        written: list[str] = []
+        with mock.patch.object(an.os, 'name', 'nt'), \
+                mock.patch.object(an, '_set_console_title', lambda t: (written.append(t), True)[1]):
+            # 1. 默认壳标题下，force=False 自动写成显示名
+            with mock.patch.object(an, '_get_console_title', lambda: 'Windows PowerShell'):
+                self.assertTrue(an.sync_console_title('agentnet-maintainer', force=False, allow_isolated_root=True))
+            self.assertEqual(written, ['agentnet-maintainer'])
+
+            # 2. Claude Code 等自定义动态标题下，force=False 绝不覆盖
+            written.clear()
+            with mock.patch.object(an, '_get_console_title', lambda: '⠐ claude-working'):
+                self.assertFalse(an.sync_console_title('agentnet-maintainer', force=False, allow_isolated_root=True))
+            self.assertEqual(written, [])
+
+            # 3. 显式 register --name (force=True) 允许更新
+            with mock.patch.object(an, '_get_console_title', lambda: 'old-name'):
+                self.assertTrue(an.sync_console_title('new-name', force=True, allow_isolated_root=True))
+            self.assertEqual(written, ['new-name'])
+
+            # 4. 隔离测试 AGENTNET_ROOT 下默认不碰真实控制台
+            written.clear()
+            with mock.patch.dict(os.environ, {'AGENTNET_ROOT': str(_ROOT)}), \
+                    mock.patch.object(an, '_get_console_title', lambda: 'Windows PowerShell'):
+                self.assertFalse(an.sync_console_title('test-name', force=True))
+            self.assertEqual(written, [])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

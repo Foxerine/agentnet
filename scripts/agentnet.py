@@ -1863,6 +1863,85 @@ def cmd_admission(args: argparse.Namespace) -> None:
     print(f'root: {ROOT}')
 
 
+_DEFAULT_SHELL_TITLES = frozenset({
+    'windows powershell',
+    'administrator: windows powershell',
+    '管理员: windows powershell',
+    'command prompt',
+    'administrator: command prompt',
+    '管理员: command prompt',
+    'powershell',
+    'pwsh',
+    'cmd',
+})
+
+
+def _is_default_shell_title(title: str) -> bool:
+    """判断控制台标题是否为未被定制的默认壳标题（如 Windows PowerShell / cmd.exe）。"""
+    normalized = ' '.join(title.strip().lower().split())
+    if not normalized or normalized in _DEFAULT_SHELL_TITLES:
+        return True
+    tail = normalized.rsplit('\\', 1)[-1].rsplit('/', 1)[-1]
+    return tail in ('powershell.exe', 'pwsh.exe', 'cmd.exe')
+
+
+def _get_console_title() -> str | None:
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetConsoleTitleW(buf, 1024)
+        return buf.value if n > 0 else ''
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _set_console_title(title: str) -> bool:
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.SetConsoleTitleW(title))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def sync_console_title(name: str, *, force: bool = False, allow_isolated_root: bool = False) -> bool:
+    """将 Windows 共享控制台标题同步为实例显示名。
+
+    - ``force=False``：仅当当前标题为空或默认壳标题（如 ``Windows PowerShell``）时写回，
+      绝不覆盖 Claude Code 等 harness 自行维护的动态标题。
+    - ``force=True``：显式 ``register --name`` 时强制更新。
+    - 隔离测试根目录（设置了 ``AGENTNET_ROOT``）默认跳过，避免单测改动开发者终端标题。
+    """
+    clean = name.strip()
+    if not clean or os.name != 'nt':
+        return False
+    if not allow_isolated_root and (os.environ.get('AGENTNET_ROOT') or '').strip():
+        return False
+    current = _get_console_title()
+    if current is None or current == clean:
+        return False
+    if not force and not _is_default_shell_title(current):
+        return False
+    return _set_console_title(clean)
+
+
+def _restore_console_title_if_reset(ctx: Ctx) -> bool:
+    """轮询器每轮轻量守护：控制台标题被新起 shell（如 PowerShell）洗回默认时写回显示名。"""
+    if os.name != 'nt' or (os.environ.get('AGENTNET_ROOT') or '').strip():
+        return False
+    current = _get_console_title()
+    if current is None or not _is_default_shell_title(current):
+        return False
+    meta = try_read_agent_meta(ctx, ctx.agent_id)
+    display_name = str((meta or {}).get('display_name') or '').strip()
+    if not display_name or current == display_name:
+        return False
+    return _set_console_title(display_name)
+
+
 def _args_register(p: argparse.ArgumentParser) -> None:
     p.add_argument('--topics', help='逗号分隔的负责主题（可后续用 charter 更新）')
     p.add_argument('--name', help='显示名——**没有默认值**，不给就在花名册里显示为 `-`。'
@@ -1909,6 +1988,10 @@ def cmd_register(args: argparse.Namespace) -> None:
 
     merge_info(ctx.info_path, updates)
     _ensure_workspace_doc(ctx)
+
+    display_name = str(read_info(ctx.info_path)[0].get('display_name') or '').strip()
+    if display_name:
+        sync_console_title(display_name, force=bool(args.name))
 
     verb = '已注册' if first_time else '已刷新（幂等）'
     print(f"[OK] {verb}")
@@ -5478,6 +5561,7 @@ def poll_loop(args: argparse.Namespace, *, stream: bool) -> None:
                 refresh_dashboard_data()
             if process_spawn_queue():
                 refresh_dashboard_data()
+            _restore_console_title_if_reset(ctx)
 
             pending = inbox_letters(ctx, ctx.agent_id)
             if pending:
