@@ -524,7 +524,8 @@ INFO_FIELD_ORDER: tuple[str, ...] = (
     'topics', 'topics_updated_at', 'plan_file',
     # 血缘（仅被 spawn 出来的实例有）
     'spawned_by',
-    # 归档（仅归档后有）
+    # 接续与归档（仅被接续或归档后有）
+    'continued_in',
     'archived_at', 'archived_by', 'archive_reason',
 )
 """固定输出顺序 —— 顺序稳定则 diff 干净、可比对。"""
@@ -1447,6 +1448,374 @@ def process_evidence_of_life(meta: dict[str, Any]) -> bool:
     return False
 
 
+CONTINUED_IN_TAIL_BYTES = 131072
+"""检测会话记录尾部 ``continued-in`` 记录时的最大回读字节数（128 KiB）。
+
+实测宿主在写入 ``continued-in`` 之后还会追加 ``last-prompt`` / ``cost-state`` 等若干尾行，
+所以不能只看最后一行；同时整份会话记录可达数百 MB，尾部定长回读保证单次检查 <1ms。
+"""
+
+
+def transcript_continued_in(transcript: str | Path | None) -> str | None:
+    """检查会话记录尾部是否有 ``type == "continued-in"`` 接续记录，返回新会话 ID。
+
+    只在文件存在且尾部出现合法 JSON 接续记录时返回非空字符串；任何 I/O 或格式异常静默返回 ``None``。
+    """
+    if not transcript:
+        return None
+    path = Path(transcript)
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return None
+        start = max(0, size - CONTINUED_IN_TAIL_BYTES)
+        with path.open('rb') as fh:
+            if start > 0:
+                fh.seek(start)
+            data = fh.read()
+    except OSError:
+        return None
+    if start > 0:
+        cut = data.find(b'\n')
+        data = data[cut + 1:] if cut >= 0 else b''
+    if b'continued-in' not in data or b'continuedInSessionId' not in data:
+        return None
+    for raw in reversed(data.splitlines()):
+        if b'continued-in' not in raw or b'continuedInSessionId' not in raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get('type') == 'continued-in':
+            nxt = record.get('continuedInSessionId')
+            if isinstance(nxt, str) and nxt.strip():
+                return nxt.strip()
+    return None
+
+
+def continued_in_target(
+        meta: dict[str, Any],
+        own_id: str,
+        *,
+        sibling_transcript_dir: Path | None = None,
+) -> str | None:
+    """判断一份登记是否已被新会话接续；若是，返回直接后继会话 ID。
+
+    优先读 frontmatter 已持久化的 ``continued_in``，再查 ``compact_scan_transcript``，
+    最后在调用方提供了同目录会话记录线索（如 ``SessionStart`` 的 ``transcript_path``）时
+    兜底检查同目录下的 ``<own_id>.jsonl``。
+    """
+    stored = meta.get('continued_in')
+    if isinstance(stored, str) and stored.strip() and stored.strip() != own_id:
+        return stored.strip()
+    transcript = meta.get('compact_scan_transcript')
+    if isinstance(transcript, str) and transcript.strip():
+        found = transcript_continued_in(transcript)
+        if found and found != own_id:
+            return found
+    if sibling_transcript_dir is not None:
+        candidate = sibling_transcript_dir / f'{own_id}.jsonl'
+        found = transcript_continued_in(candidate)
+        if found and found != own_id:
+            return found
+    return None
+
+
+def _read_agent_or_archived_meta(ws: Workspace, agent_id: str) -> dict[str, Any] | None:
+    """读取活跃登记或最新归档副本的 frontmatter；不存在或损坏时返回 ``None``。"""
+    info = ws.info_path_of(agent_id)
+    if info.exists():
+        try:
+            return read_info(info)[0]
+        except SystemExit:
+            return None
+    archived = archived_copy(ws, agent_id)
+    if archived is not None and (archived / 'info.md').exists():
+        try:
+            return read_info(archived / 'info.md')[0]
+        except SystemExit:
+            return None
+    return None
+
+
+def transcript_starts_with_compact_continuation(transcript: str | Path | None) -> bool:
+    """检查新会话记录开头是否包含带 ``logicalParentUuid`` 的 ``compact_boundary``。
+
+    实测宿主在自动压缩切换会话 ID 时，旧会话记录末尾往往**没有** ``continued-in``，
+    但新会话记录前几行必然写入 ``type == "system"`` ∧ ``subtype == "compact_boundary"`` ∧
+    非空 ``logicalParentUuid``。逐行读前 15 行（总字节上限 2 MiB），避免单行过大被截断。
+    """
+    if not transcript:
+        return False
+    path = Path(transcript)
+    try:
+        with path.open('rb') as fh:
+            total = 0
+            for _ in range(15):
+                raw = fh.readline(1024 * 1024)
+                if not raw:
+                    break
+                total += len(raw)
+                if total > 2 * 1024 * 1024:
+                    break
+                if b'compact_boundary' not in raw or b'logicalParentUuid' not in raw:
+                    continue
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                if (isinstance(record, dict)
+                        and record.get('type') == 'system'
+                        and record.get('subtype') == 'compact_boundary'
+                        and isinstance(record.get('logicalParentUuid'), str)
+                        and bool(record['logicalParentUuid'].strip())):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _has_own_live_poller(meta: dict[str, Any]) -> bool:
+    """登记是否拥有独立且仍存活的 ``poller_pid``（与宿主 ``pid`` 不同）。"""
+    poller = meta.get('poller_pid')
+    own_pid = int(meta.get('pid') or 0)
+    return isinstance(poller, int) and poller > 0 and poller != own_pid and pid_alive(poller)
+
+
+def _meta_dt(meta: dict[str, Any], key: str, ref: datetime) -> datetime | None:
+    val = meta.get(key)
+    if not isinstance(val, datetime):
+        return None
+    return val if val.tzinfo is not None else val.replace(tzinfo=ref.tzinfo)
+
+
+def pid_owned_by_other_active(
+        ws: Workspace,
+        agent_id: str,
+        meta: dict[str, Any],
+        *,
+        at: datetime | None = None,
+        candidates: list[tuple[str, dict[str, Any]]] | None = None,
+        extra_transcripts: dict[str, str] | None = None,
+) -> tuple[str, bool] | None:
+    """判断 ``meta['pid']`` 是否已被同 workspace 下另一个活跃登记接管。
+
+    返回 ``(接管者_id, 是否为会话接续后继)``；未被接管则返回 ``None``。
+
+    - 若本登记有独立存活的 ``poller_pid``，视为仍在独立收信，不被普通同 pid 登记接管
+      （除非对方是明确的自动压缩接续且心跳更新）。
+    - **自动压缩接续（0 秒识别）**：对方 ``registered_at`` 晚于本登记、``last_active`` 不早于
+      本登记，且对方会话记录开头含 ``compact_boundary + logicalParentUuid`` ⇒ ``(oid, True)``。
+    - **通用同 pid 接管（超时兜底，不依赖特定宿主格式）**：本登记无独立存活 poller 且已超过
+      ``dead_after_s()`` 未心跳，而同 ``pid`` 下另一活跃登记（有活 poller 或心跳新鲜）的
+      ``last_active`` 严格更新 ⇒ 若对方 ``registered_at`` 更晚，判为会话接续后继 ``(oid, True)``；
+      否则（例如短命子调用继承父 pid 后退出）判为 ``(oid, False)``——说明 ``pid`` 属于父会话、
+      不得再拿它给本登记续命，但也不把父会话误标为本登记的后继。
+    """
+    pid = int(meta.get('pid') or 0)
+    if pid <= 0:
+        return None
+    ref = at or now()
+    self_last = _meta_dt(meta, 'last_active', ref)
+    self_reg = _meta_dt(meta, 'registered_at', ref)
+    self_has_poller = _has_own_live_poller(meta)
+    self_stale = stale_seconds(meta, ref) > dead_after_s()
+
+    pool = candidates if candidates is not None else [(aid, m) for aid, m, _ in iter_agents(ws)]
+    best: tuple[int, datetime, str, bool] | None = None
+    for oid, om in pool:
+        if oid == agent_id:
+            continue
+        if str(om.get('status', STATUS_ACTIVE)) in TERMINAL_STATUSES:
+            continue
+        if int(om.get('pid') or 0) != pid:
+            continue
+        if continued_in_target(om, oid) is not None:
+            continue
+        o_has_poller = _has_own_live_poller(om)
+        o_fresh = stale_seconds(om, ref) <= dead_after_s()
+        if not (o_has_poller or o_fresh):
+            continue
+        o_last = _meta_dt(om, 'last_active', ref)
+        o_reg = _meta_dt(om, 'registered_at', ref)
+
+        o_tx = (extra_transcripts or {}).get(oid) or om.get('compact_scan_transcript')
+        is_compact_cont = (
+            o_reg is not None and self_reg is not None and o_reg > self_reg
+            and (self_last is None or o_last is None or o_last >= self_last)
+            and (not self_has_poller or (self_last is not None and o_last is not None and o_last > self_last))
+            and transcript_starts_with_compact_continuation(o_tx)
+        )
+        is_stale_takeover = (
+            not self_has_poller and self_stale
+            and (self_last is None or (o_last is not None and o_last > self_last))
+        )
+        if not (is_compact_cont or is_stale_takeover):
+            continue
+        is_successor = is_compact_cont or bool(
+            o_reg is not None and self_reg is not None and o_reg > self_reg
+        )
+        rank = (1 if is_successor else 0, o_last or o_reg or ref, oid, is_successor)
+        if best is None or rank[:2] > best[:2]:
+            best = rank
+    if best is None:
+        return None
+    return best[2], best[3]
+
+
+def _transfer_inbox_letters(ws: Workspace, old_id: str, new_id: str) -> int:
+    """把旧会话 ``inbox/`` 里未读信原子迁移到后继会话 ``inbox/``（已存在则跳过，防重复）。"""
+    if old_id == new_id or not ws.info_path_of(new_id).exists():
+        return 0
+    old_inbox = ws.agent_dir(old_id) / 'inbox'
+    if not old_inbox.is_dir():
+        return 0
+    new_dir = ws.agent_dir(new_id)
+    new_inbox = new_dir / 'inbox'
+    new_read = new_dir / 'read'
+    new_inbox.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for letter in sorted(p for p in old_inbox.iterdir() if p.suffix == '.md'):
+        if (new_inbox / letter.name).exists() or (new_read / letter.name).exists():
+            continue
+        try:
+            replace_with_retry(letter, new_inbox / letter.name)
+            moved += 1
+        except (FileNotFoundError, PermissionError):
+            continue
+    return moved
+
+
+def resolve_continuation_chain(
+        ws: Workspace,
+        agent_id: str,
+        meta: dict[str, Any] | None = None,
+        *,
+        max_hops: int = 8,
+        at: datetime | None = None,
+) -> str | None:
+    """沿会话接续链（``continued-in`` + 同 pid 接续）追踪最终后继会话 ID（带环检测与跳数上限）。"""
+    visited: set[str] = {agent_id}
+    cur_id = agent_id
+    cur_meta = meta if meta is not None else _read_agent_or_archived_meta(ws, agent_id)
+    last_successor: str | None = None
+    for _ in range(max_hops):
+        if cur_meta is None:
+            break
+        nxt = continued_in_target(cur_meta, cur_id)
+        if not nxt and ws.info_path_of(cur_id).exists():
+            taken = pid_owned_by_other_active(ws, cur_id, cur_meta, at=at)
+            if taken is not None and taken[1]:
+                nxt = taken[0]
+        if not nxt or nxt in visited:
+            break
+        visited.add(nxt)
+        last_successor = nxt
+        cur_id = nxt
+        cur_meta = _read_agent_or_archived_meta(ws, cur_id)
+    return last_successor
+
+
+def pid_shared_with_active_agents(ws: Workspace, pid: int, exclude_id: str) -> list[str]:
+    """返回 ``agents/`` 中除 ``exclude_id`` 外共用同一 ``pid`` 的活跃（非终态、未被接续）登记 ID 列表。
+
+    会话经 ``continued-in`` / 自动压缩换新 ID 或多会话共用同一宿主进程时，旧登记与新登记的 ``pid`` 相同；
+    终止旧登记前必须核查此列表，防止 ``kill`` / ``archive --force`` / ``reset`` 误杀仍在运行的宿主进程。
+    """
+    if pid <= 0:
+        return []
+    co_owners: list[str] = []
+    for aid, m, _ in iter_agents(ws):
+        if aid == exclude_id:
+            continue
+        if str(m.get('status', STATUS_ACTIVE)) in TERMINAL_STATUSES:
+            continue
+        if continued_in_target(m, aid) is not None:
+            continue
+        m_pid = int(m.get('pid') or 0)
+        m_poller = int(m.get('poller_pid') or 0)
+        if pid in (m_pid, m_poller):
+            co_owners.append(aid)
+    return sorted(co_owners)
+
+
+def _stop_unshared_poller(ws: Workspace, meta: dict[str, Any], target_id: str, skip_pid: int) -> None:
+    """仅当目标的 ``poller_pid`` 独立且未被其他活跃登记共用时终止它。"""
+    poller = meta.get('poller_pid')
+    if (isinstance(poller, int) and poller > 0 and poller != skip_pid
+            and pid_alive(poller)
+            and not pid_shared_with_active_agents(ws, poller, exclude_id=target_id)):
+        terminate_pid(poller)
+
+
+def _reconcile_shared_pid_on_register(
+        ctx: 'Ctx',
+        *,
+        transcript_path: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """新会话注册或启动轮询时检查同 ``pid`` 下的既有活跃登记：
+
+    - 若对方已被本会话（或另一会话）接续（``continued-in``、自动压缩 ``compact_boundary``，
+      或旧登记无活 poller 且已超时静默、注册早于本会话），自动把旧收件箱里的未读信转入本会话，
+      再归档旧登记并记录 ``continued_in``（绝不终止共用 ``pid``）。
+    - 若无法确认接续关系（例如两个新鲜会话同 pid），不自动归档，返回告警提醒人工核查。
+    """
+    if ctx.pid <= 0:
+        return [], []
+    my_meta = read_info(ctx.info_path)[0] if ctx.info_path.exists() else {}
+    my_tx = transcript_path or (
+        str(my_meta.get('compact_scan_transcript')) if my_meta.get('compact_scan_transcript') else None
+    )
+    sibling_dir = Path(my_tx).parent if my_tx else None
+    extra_tx = {ctx.agent_id: my_tx} if my_tx else None
+    all_agents = [(aid, m) for aid, m, _ in iter_agents(ctx)]
+    ref = now()
+    retired: list[str] = []
+    warnings: list[str] = []
+    for aid, m in all_agents:
+        if aid == ctx.agent_id:
+            continue
+        if str(m.get('status', STATUS_ACTIVE)) in TERMINAL_STATUSES:
+            continue
+        if int(m.get('pid') or 0) != ctx.pid:
+            continue
+        successor = continued_in_target(m, aid, sibling_transcript_dir=sibling_dir)
+        if successor is None:
+            taken = pid_owned_by_other_active(
+                ctx, aid, m, at=ref, candidates=all_agents, extra_transcripts=extra_tx,
+            )
+            if taken is not None and taken[1]:
+                successor = taken[0]
+        if successor is not None:
+            moved = _transfer_inbox_letters(ctx, aid, successor)
+            leftover = len(inbox_letters(ctx, aid))
+            _stop_unshared_poller(ctx, m, aid, skip_pid=ctx.pid)
+            archive_agent(
+                ctx, aid, ctx.agent_id[:8], f'continued in {successor[:8]}',
+                extra_meta={'continued_in': successor},
+            )
+            msg = f"已自动归档被接续的旧会话 `{aid[:8]}`（→ `{successor[:8]}`，未碰共用 pid {ctx.pid}）。"
+            if moved:
+                msg += f" 已将其收件箱中 {moved} 封未读信转入 `{successor[:8]}` 收件箱（请 `agentnet drain` 查收）。"
+            elif leftover:
+                archived = archived_copy(ctx, aid)
+                inbox_hint = str(archived / 'inbox') if archived else 'archive/'
+                msg += f" ⚠ 旧会话归档时仍有 {leftover} 封未读信件（见 `{inbox_hint}`）。"
+            retired.append(msg)
+        else:
+            label = f"`{aid[:8]}`"
+            dname = str(m.get('display_name') or '').strip()
+            if dname:
+                label += f" ({dname})"
+            warnings.append(
+                f"检测到同 pid ({ctx.pid}) 下仍有活跃登记 {label}。"
+                f"若它是 resume/自动压缩前的旧会话，请用 `agentnet archive {aid[:8]} --force` "
+                f"安全归档（共用 pid 时只归档登记、不会杀进程）。"
+            )
+    return retired, warnings
+
+
 def effective_status(meta: dict[str, Any], at: datetime | None = None,
                      verify_pid: bool = False) -> str:
     """**读取时**推算存活状态，而不是信任存过的 ``status``。
@@ -1993,12 +2362,18 @@ def cmd_register(args: argparse.Namespace) -> None:
     if display_name:
         sync_console_title(display_name, force=bool(args.name))
 
+    retired_notices, shared_pid_warnings = _reconcile_shared_pid_on_register(ctx)
+
     verb = '已注册' if first_time else '已刷新（幂等）'
     print(f"[OK] {verb}")
     print(f"  agent_id  : {ctx.agent_id}")
     print(f"  workspace : {ctx.slug}")
     print(f"  cwd       : {ctx.cwd}")
     print(f"  info      : {ctx.info_path}")
+    for note in retired_notices:
+        print(f"  [自动归档] {note}")
+    for warn in shared_pid_warnings:
+        print(f"  [WARN] {warn}")
     # **没名字要说出来。** 此前既没有默认值、也没有任何提示，于是人类直接启动的实例
     # 从注册那一刻起就在花名册里显示为 `-`，而且能一直无名地跑完整个会话
     # （`b8839ea3` 实测：跑了几十轮、发了十几封信才被用户问"这个实例是谁"才发现）。
@@ -2276,8 +2651,22 @@ def cmd_who(args: argparse.Namespace) -> None:
     flagged = 0
     unreachable = 0
     unarmed = 0
-    for agent_id, meta, _ in iter_agents(target, include_archived=args.include_archived):
-        status = effective_status(meta, at, verify_pid=True)
+    all_entries = list(iter_agents(target, include_archived=args.include_archived))
+    active_candidates = [(aid, m) for aid, m, _ in all_entries
+                         if str(m.get('status', STATUS_ACTIVE)) != STATUS_ARCHIVED]
+    for agent_id, meta, _ in all_entries:
+        is_archived = str(meta.get('status', STATUS_ACTIVE)) == STATUS_ARCHIVED
+        successor = None if is_archived else continued_in_target(meta, agent_id)
+        taken = (None if (is_archived or successor is not None)
+                 else pid_owned_by_other_active(target, agent_id, meta, at=at, candidates=active_candidates))
+        if successor is None and taken is not None and taken[1]:
+            successor = taken[0]
+        if successor:
+            status = 'continued'
+        elif taken is not None:
+            status = effective_status(meta, at, verify_pid=False)
+        else:
+            status = effective_status(meta, at, verify_pid=True)
         if args.alive and status != STATUS_ACTIVE:
             continue
         topics = meta.get('topics') or []
@@ -2285,8 +2674,11 @@ def cmd_who(args: argparse.Namespace) -> None:
             continue
         stale = stale_seconds(meta, at)
         stale_txt = '-' if stale == float('inf') else f"{int(stale // 60)}m"
-        hint = stalled_hint(meta, oldest_unread_min(target, agent_id, at), at)
-        flagged += 1 if hint else 0
+        if successor:
+            hint = f"已接续→{successor[:8]}"
+        else:
+            hint = stalled_hint(meta, oldest_unread_min(target, agent_id, at), at)
+            flagged += 1 if hint else 0
         reach = reachability(meta)
         unreachable += 1 if reach.startswith('✗') else 0
         unarmed += 1 if reach == '未挂' else 0
@@ -2932,6 +3324,12 @@ def resolve_target(ws: Workspace, token: str,
                     # —— 此处原注释写得像带戳是默认形态，**那是错的**。
                     # ⇒ `strip_archive_stamp` 对两种都正确（纯 uuid 原样返回）。
                     return [strip_archive_stamp(archived[0])], None
+                archived_id = strip_archive_stamp(archived[0])
+                successor = resolve_continuation_chain(ws, archived_id)
+                if successor:
+                    return [], (f"`{archived_id[:8]}` 已归档且已接续到新会话 `{successor[:8]}`"
+                                f"（完整 id: {successor}），不要 restore 旧 id，"
+                                f"请直接改投 `{successor[:8]}`；若确需强投旧归档才加 `--force`。")
                 return [], (f"`{archived[0][:8]}` 已归档，不能投信。"
                             f"若确需送达，先 `agentnet restore {archived[0][:8]}` "
                             f"让它回到可收信状态；或加 `--force` 强投"
@@ -2981,14 +3379,29 @@ def undeliverable_reason(ws: Workspace, agent_id: str, force: bool) -> str | Non
         # 但**处置相同**，所以给同一条出路，并与 `resolve_target` 的措辞保持一致。
         if force:
             return None          # 显式 --force：照旧尊重调用方的决定
+        successor = resolve_continuation_chain(ws, agent_id)
+        if successor:
+            return (f"`{agent_id[:8]}` 已归档且已接续到新会话 `{successor[:8]}`"
+                    f"（完整 id: {successor}），投给旧 id 不会有人读。\n"
+                    f"  请直接改投 `{successor[:8]}`，不要 restore 旧 id；"
+                    f"确需强投旧归档才加 `--force`。")
         return (f"`{agent_id[:8]}` 的登记不在花名册里（多半**已归档**）——"
                 f"投过去的信落在归档目录里，**永远不会被 poll 到**。\n"
                 f"  若确需送达：先 `agentnet restore {agent_id[:8]}` 让它回到可收信状态；"
                 f"或加 `--force` 强投（⚠ **那只是让命令成功，不代表有人会读**）。")
     meta, _ = read_info(info_path)
+    if not force:
+        successor = resolve_continuation_chain(ws, agent_id, meta)
+        if successor:
+            return (f"会话已接续到新 id `{successor[:8]}`（完整 id: {successor}），"
+                    f"投给旧 id 不会有人读。请改投 `{successor[:8]}`；"
+                    f"确需强投旧壳才加 `--force`。")
     # verify_pid：投递值得多花一次系统调用——它在这里只会**救**收件人
     # （心跳超时但进程还在 ⇒ 照投），不会多杀一个。
-    status = effective_status(meta, verify_pid=True)
+    # 例外：若 pid 已被同 workspace 下另一个更活跃的登记接管（如短命子调用继承父 pid 后退出），
+    # 不能再拿父进程的 pid 存活给已静默超时的旧壳续命。
+    taken = pid_owned_by_other_active(ws, agent_id, meta)
+    status = effective_status(meta, verify_pid=(taken is None))
     if status == STATUS_ACTIVE or force:
         return None
     stale = stale_seconds(meta)
@@ -5538,6 +5951,9 @@ def poll_loop(args: argparse.Namespace, *, stream: bool) -> None:
     _self_meta = try_read_agent_meta(ctx, ctx.agent_id)
     my_spawner = str((_self_meta or {}).get('spawned_by') or '')
     owner = session_owner_pid()
+    # 轮询启动时做一次轻量同 pid 对账：若会话刚经自动压缩 / resume 换了新 id，
+    # 自动归档旧壳并把旧收件箱里的未读信转入本收件箱（随后第一轮循环即可投递）。
+    run_opportunistic(lambda: _reconcile_shared_pid_on_register(ctx), '同进程旧会话对账')
     try:
         while True:
             # 该退位就**立刻退位，且什么都不写** —— 让位比抢着做完手上的事重要。
@@ -8255,6 +8671,17 @@ def cmd_kill(args: argparse.Namespace) -> None:
         _die("不能 kill 自己。要退出用 `agentnet exit`（会归档你的往来）。")
     meta, _ = read_info(ctx.info_path_of(target))
     pid = int(meta.get('pid') or 0)
+    if pid > 0:
+        co_owners = pid_shared_with_active_agents(ctx, pid, exclude_id=target)
+        if co_owners:
+            who = ', '.join(
+                f"{aid[:8]}（你自己）" if aid == ctx.agent_id else aid[:8]
+                for aid in co_owners
+            )
+            _die(f"拒绝终止 pid {pid}：它正被其他活跃登记共用（{who}），直接 kill 会误杀仍在运行的会话。\n"
+                 f"  若 `{target[:8]}` 只是 resume/接续前的旧会话空壳，请改用：\n"
+                 f"    agentnet archive {target[:8]} --force\n"
+                 f"  （检测到共用 pid 时只归档登记，不会终止共用进程。）")
     if pid <= 0 and args.force:
         ok, how = _confirm_unstarted_shell_dead(target)
     else:
@@ -8370,6 +8797,14 @@ def cmd_reset(args: argparse.Namespace) -> None:
     stranded = len(inbox_letters(ctx, target))
 
     pid = int(meta.get('pid') or 0)
+    if pid > 0:
+        co_owners = pid_shared_with_active_agents(ctx, pid, exclude_id=target)
+        if co_owners:
+            who = ', '.join(
+                f"{aid[:8]}（你自己）" if aid == ctx.agent_id else aid[:8]
+                for aid in co_owners
+            )
+            _die(f"拒绝重置 {target[:8]}：其 pid {pid} 正被其他活跃登记共用（{who}），终止它会误杀仍在运行的会话。")
     ok, how = terminate_pid(pid)
     if not ok:
         _die(f"未能确认 {target[:8]} 已终止（尝试：{how}），中止重置。")
@@ -8802,6 +9237,10 @@ def _run_session_hook(args: argparse.Namespace, payload: dict[str, Any], ctx: Ct
     if meta is None:  # 同上：本调用没传 expect
         _die('info.md 写入被前置条件拒绝（不应发生）')
     _ensure_workspace_doc(ctx)
+    hook_transcript = payload.get('transcript_path')
+    retired_notices, shared_pid_warnings = _reconcile_shared_pid_on_register(
+        ctx, transcript_path=str(hook_transcript) if hook_transcript else None,
+    )
 
     # **钩子绝不消费收件箱。** 曾经在这里把 errand 消费掉并试图经 initialUserMessage 注入，
     # 结果 harness 未采纳该字段 → 信被移进 read/、任务却没送达，子实例抱着空提示符干等，
@@ -8816,6 +9255,10 @@ def _run_session_hook(args: argparse.Namespace, payload: dict[str, Any], ctx: Ct
         f"同 workspace 当前有 {len(peers)} 个活跃同伴（`agentnet who` 查看）。",
     ]
     lines += provenance_lines(meta)
+    for note in retired_notices:
+        lines += ['', f"[自动归档] {note}"]
+    for warn in shared_pid_warnings:
+        lines += ['', f"[WARN] {warn}"]
 
     # 被 spawn 出来的实例：把它所属角色的职责边界讲清楚。
     # 走 additionalContext 而不是 argv —— 非 ASCII 文本穿命令行会被码页损坏。
@@ -9327,7 +9770,14 @@ def absorb_shell(shell: Path, destination: Path) -> tuple[int, Path | None]:
     return rescued, None
 
 
-def archive_agent(ws: Workspace, agent_id: str, by: str, reason: str) -> list[str]:
+def archive_agent(
+        ws: Workspace,
+        agent_id: str,
+        by: str,
+        reason: str,
+        *,
+        extra_meta: dict[str, Any] | None = None,
+) -> list[str]:
     """把一个 agent 整目录移入 archive/，并释放它持有的锁。返回释放掉的锁名。
 
     先 ``os.replace`` 移目录、**再**写归档字段：移完之后原路径已无人竞争，
@@ -9341,13 +9791,16 @@ def archive_agent(ws: Workspace, agent_id: str, by: str, reason: str) -> list[st
     if destination.exists():
         destination = ws.archive_dir / f"{agent_id}-{now().strftime('%Y%m%dT%H%M%S')}"
     os.replace(source, destination)
-    merge_info(destination / 'info.md', {
+    updates: dict[str, Any] = {
         'status': STATUS_ARCHIVED,
         'poller_pid': None,
         'archived_at': now(),
         'archived_by': by,
         'archive_reason': reason,
-    })
+    }
+    if extra_meta:
+        updates.update(extra_meta)
+    merge_info(destination / 'info.md', updates)
     return released
 
 
@@ -9395,10 +9848,24 @@ def cmd_sweep(args: argparse.Namespace) -> None:
     ctx = Ctx()
     at = now()
     threshold = archive_after_s()
-    victims: list[tuple[str, dict[str, Any], float, int, list[str]]] = []
+    victims: list[tuple[str, dict[str, Any], float, int, list[str], str | None]] = []
     spared: list[str] = []
     deaf: list[str] = []
-    for agent_id, meta, _ in iter_agents(ctx):
+    all_entries = list(iter_agents(ctx))
+    candidates = [(aid, m) for aid, m, _ in all_entries]
+    for agent_id, meta, _ in all_entries:
+        # 已接续（continued-in / 自动压缩 / 同 pid 被新会话接管）的旧会话空壳：
+        # 直接归档并记下后继 id；绝不能被共用 pid 的 process_evidence_of_life 救活。
+        successor = continued_in_target(meta, agent_id)
+        taken = (None if successor is not None
+                 else pid_owned_by_other_active(ctx, agent_id, meta, at=at, candidates=candidates))
+        if successor is None and taken is not None and taken[1]:
+            successor = taken[0]
+        if successor is not None:
+            stale = stale_seconds(meta, at)
+            unread = len(inbox_letters(ctx, agent_id))
+            victims.append((agent_id, meta, stale, unread, held_locks(ctx, agent_id), successor))
+            continue
         # **聋掉的子实例**：收件箱有信、却没有活着的收信器 ⇒ 通知拉起它的那一方。
         # 这与归档无关，所以在 threshold 判断**之前**做——一个刚回完信、
         # 心跳还新鲜的实例照样可能已经聋了（实测 `80b6bc91`：read=6 sent=6、
@@ -9413,13 +9880,13 @@ def cmd_sweep(args: argparse.Namespace) -> None:
             continue
         # 静默 ≠ 死亡。有活进程就放过——**归档比判死更狠**：它把 agent 从花名册上摘掉、
         # 把未读信件一起埋进 archive/，而投给它的信从此被当场拒绝。
-        # 实测（2026-08-20）：`17948ac6` 三天内被归档 15 次、`defe499a` 10 次——
-        # 它们都在干活，只是埋头十分钟没调过 agentnet。
-        if process_evidence_of_life(meta):
+        # 例外：若共用 pid 已被另一个更活跃的登记接管（taken 非 None，且本登记无活 poller），
+        # 该 pid 的存活证据属于接管者而非本登记，不得再放过。
+        if taken is None and process_evidence_of_life(meta):
             spared.append(f"{agent_id[:8]}（静默 {int(stale // 60)} 分钟，但进程还活着）")
             continue
         unread = len(inbox_letters(ctx, agent_id))
-        victims.append((agent_id, meta, stale, unread, held_locks(ctx, agent_id)))
+        victims.append((agent_id, meta, stale, unread, held_locks(ctx, agent_id), None))
 
     # 聋掉的子实例**与归档无关**，所以两条出口都要报——否则通知发了却没人知道发过。
     if deaf and not args.quiet:
@@ -9455,9 +9922,11 @@ def cmd_sweep(args: argparse.Namespace) -> None:
         # 而实际上有一批被进程证据救下来了。
         lines += [f"另有 {len(spared)} 个超时但**有活进程**，已放过："] + \
                  [f"- {s}" for s in spared] + ['']
-    for agent_id, meta, stale, unread, locks in victims:
+    for agent_id, meta, stale, unread, locks, successor in victims:
         lines.append(f"## `{agent_id[:8]}` {meta.get('display_name') or ''}")
-        lines.append(f"- 静默：{int(stale // 60)} 分钟（last_active={meta.get('last_active')}）")
+        if successor:
+            lines.append(f"- 归档原因：会话已接续到 `{successor[:8]}`（continued-in）")
+        lines.append(f"- 静默：{int(stale // 60) if stale != float('inf') else '?'} 分钟（last_active={meta.get('last_active')}）")
         lines.append(f"- 存档状态：{meta.get('status')}")
         lines.append(f"- 未读信件：{unread} 封（随目录一起归档，恢复后仍在）")
         lines.append(f"- 持有的锁：{', '.join(locks) if locks else '无'}")
@@ -9468,13 +9937,22 @@ def cmd_sweep(args: argparse.Namespace) -> None:
         print('\n'.join(lines))
         return
 
-    for agent_id, meta, stale, _, _ in victims:
+    for agent_id, meta, stale, _, _, successor in victims:
         # **带着未了的终态信欠账离场 ⇒ 通知等待方。** 这是把「无上界等待」变成
         # 「有界 + 有通知」的唯一环节：作者等的是结构化终态信，而它永远不会来了。
         # 上界 = 归档阈值。⛔ 必须在 archive_agent 之前发——之后目录就搬走了。
-        notify_review_debt(ctx, agent_id, meta, int(stale // 60))
-        released = archive_agent(ctx, agent_id, 'sweep',
-                                 f'no heartbeat for {int(stale // 60)}m')
+        notify_review_debt(ctx, agent_id, meta, 0 if stale == float('inf') else int(stale // 60))
+        if successor:
+            moved = _transfer_inbox_letters(ctx, agent_id, successor)
+            _stop_unshared_poller(ctx, meta, agent_id, skip_pid=int(meta.get('pid') or 0))
+            reason = f'continued in {successor[:8]}'
+            extra: dict[str, Any] | None = {'continued_in': successor}
+            if moved:
+                lines.append(f"已把 `{agent_id[:8]}` 收件箱中 {moved} 封未读信转入 `{successor[:8]}` 收件箱")
+        else:
+            reason = f'no heartbeat for {int(stale // 60)}m'
+            extra = None
+        released = archive_agent(ctx, agent_id, 'sweep', reason, extra_meta=extra)
         if released:
             lines.append(f"已释放 `{agent_id[:8]}` 持有的锁：{', '.join(released)}")
     report = '\n'.join(lines) + '\n'
@@ -9503,21 +9981,52 @@ def cmd_archive(args: argparse.Namespace) -> None:
         _die('不能归档自己。要退出用 `agentnet exit`。')
     meta, _ = read_info(ctx.info_path_of(target))
     status = effective_status(meta)
-    if status == STATUS_ACTIVE and not args.force:
+    pid = int(meta.get('pid') or 0)
+    successor = continued_in_target(meta, target)
+    if successor is None:
+        taken = pid_owned_by_other_active(ctx, target, meta)
+        if taken is not None and taken[1]:
+            successor = taken[0]
+    co_owners = pid_shared_with_active_agents(ctx, pid, exclude_id=target) if pid > 0 else []
+    archive_reason = f'manual archive (was {status})'
+    extra_meta: dict[str, Any] | None = None
+    if successor is not None:
+        # 已接续的旧壳：无需 --force，也不终止宿主 pid（它已经属于新会话）。
+        _stop_unshared_poller(ctx, meta, target, skip_pid=pid)
+        archive_reason = f'continued in {successor[:8]}'
+        extra_meta = {'continued_in': successor}
+        print(f"  检测到 `{target[:8]}` 已接续到 `{successor[:8]}`，跳过终止 pid {pid}，直接归档旧壳。")
+    elif status == STATUS_ACTIVE and not args.force:
+        if co_owners:
+            who = ', '.join(
+                f"{aid[:8]}（你自己）" if aid == ctx.agent_id else aid[:8]
+                for aid in co_owners
+            )
+            _die(f"{target[:8]} 仍为 active（且与 {who} 共用 pid {pid}）。"
+                 f"若确认它是旧会话空壳，请加 --force 归档（共用 pid 时只归档登记，不会杀进程）。")
         _die(f"{target[:8]} 还活着（心跳新鲜）。确要归档请加 --force（会先终止它）。")
-    if status == STATUS_ACTIVE:
-        pid = int(meta.get('pid') or 0)
+    elif status == STATUS_ACTIVE:
         if pid <= 0:
             ok, how = _confirm_unstarted_shell_dead(target)
+            if not ok:
+                _die(f"未能确认 {target[:8]} 已终止（{how}），中止归档。")
+            print(f"  已确认未启动空壳 —— {how}")
+        elif co_owners:
+            who = ', '.join(
+                f"{aid[:8]}（你自己）" if aid == ctx.agent_id else aid[:8]
+                for aid in co_owners
+            )
+            _stop_unshared_poller(ctx, meta, target, skip_pid=pid)
+            print(f"  ⚠ pid {pid} 正被其他活跃登记共用（{who}），已跳过终止进程，仅归档本登记。")
         else:
             ok, how = terminate_pid(pid)
-        if not ok:
-            _die(f"未能确认 {target[:8]} 已终止（{how}），中止归档。")
-        print(f"  已先终止 pid {pid} —— {how}")
+            if not ok:
+                _die(f"未能确认 {target[:8]} 已终止（{how}），中止归档。")
+            print(f"  已先终止 pid {pid} —— {how}")
     # ⚠ **在 archive_agent 之前**销账：提醒住在**我自己**的 `reminders/` 下，
     # 与目标目录搬不搬走无关；但放前面可保证「终止 ⇒ 销账」在两条分支上都成立。
     _mute_reminders_to(ctx, target)
-    released = archive_agent(ctx, target, ctx.agent_id[:8], f'manual archive (was {status})')
+    released = archive_agent(ctx, target, ctx.agent_id[:8], archive_reason, extra_meta=extra_meta)
     print(f"[OK] 已归档 {target[:8]}")
     if released:
         print(f"  释放的锁：{', '.join(released)}")
@@ -9816,13 +10325,26 @@ def run_console_action(ws: Workspace, action: dict[str, Any]) -> str:
             return focus_agent(ws, agent_id)[1]
         if verb == 'kill':
             meta, _ = read_info(ws.info_path_of(agent_id))
-            ok, how = terminate_pid(int(meta.get('pid') or 0))
+            pid = int(meta.get('pid') or 0)
+            co_owners = pid_shared_with_active_agents(ws, pid, exclude_id=agent_id) if pid > 0 else []
+            if co_owners:
+                return (f"拒绝终止 {agent_id[:8]}：pid {pid} 正被其他活跃登记共用"
+                        f"（{', '.join(a[:8] for a in co_owners)}），请改用 archive 仅归档空壳")
+            ok, how = terminate_pid(pid)
             if not ok:
                 return f"{agent_id[:8]} 未能确认终止（{how}），未改写 status"
             merge_info(ws.info_path_of(agent_id), {'status': STATUS_EXITED, 'poller_pid': None})
             return f"已终止 {agent_id[:8]}（{how}）"
         if verb == 'archive':
-            released = archive_agent(ws, agent_id, 'console', 'archived from dashboard')
+            meta, _ = read_info(ws.info_path_of(agent_id))
+            successor = continued_in_target(meta, agent_id)
+            if successor is None:
+                taken = pid_owned_by_other_active(ws, agent_id, meta)
+                if taken is not None and taken[1]:
+                    successor = taken[0]
+            reason = f'continued in {successor[:8]}' if successor else 'archived from dashboard'
+            extra = {'continued_in': successor} if successor else None
+            released = archive_agent(ws, agent_id, 'console', reason, extra_meta=extra)
             return f"已归档 {agent_id[:8]}" + (f"，释放锁 {', '.join(released)}" if released else '')
         if verb == 'restore':
             destination = ws.agents_dir / agent_id
@@ -9954,6 +10476,8 @@ def cmd_restore(args: argparse.Namespace) -> None:
         from_older += moved
         if leftover is not None:
             older_left.append(leftover.name)
+    restored_meta = read_info(destination / 'info.md')[0] if (destination / 'info.md').exists() else {}
+    continued_to = continued_in_target(restored_meta, agent_id)
     merge_info(destination / 'info.md', {
         'status': STATUS_ACTIVE,
         'last_active': now(),
@@ -9964,6 +10488,9 @@ def cmd_restore(args: argparse.Namespace) -> None:
     })
     unread = len(inbox_letters(ctx, agent_id))
     print(f"[OK] 已恢复 {agent_id[:8]} → agents/")
+    if continued_to:
+        print(f"  [WARN] 该会话曾记录已接续到 `{continued_to[:8]}`（完整 id: {continued_to}），"
+              f"恢复旧 id 可能导致与新会话并行收信。")
     if shell:
         fate = f"已留在 `{stuck.name}` 待人工确认" if stuck else '已删除'
         print(f"  路上挡着一个空壳目录（归档后仍在跑的轮询器写回来的）：{fate}"

@@ -4063,5 +4063,340 @@ class TestGitDiscovery(Base):
             self.assertEqual(written, [])
 
 
+class TestSessionContinuationAndSharedPid(Base):
+    """同一宿主进程切换会话 ID（resume continued-in / 自动压缩 / 同 pid 接管）与共用 pid 保护。"""
+
+    def test_transcript_continued_in_reads_non_final_tail_line(self) -> None:
+        """continued-in 之后宿主还会追加 last-prompt / cost-state，不能只读最后一行。"""
+        tx = self.tmp / 'old-session.jsonl'
+        new_id = 'bbbbbbbb-0000-0000-0000-000000000002'
+        # 构造大于 CONTINUED_IN_TAIL_BYTES 的前缀，顺带验证尾部回读与半行截断安全
+        padding = ('{"type":"padding","text":"' + ('x' * 1000) + '"}\n') * 150
+        tail = '\n'.join([
+            json.dumps({'type': 'continued-in', 'continuedInSessionId': new_id}),
+            json.dumps({'type': 'last-prompt', 'lastPrompt': 'ok'}),
+            json.dumps({'type': 'cost-state', 'totalCostUSD': 1.23}),
+        ]) + '\n'
+        tx.write_text(padding + tail, encoding='utf-8')
+        self.assertEqual(an.transcript_continued_in(tx), new_id)
+
+        normal = self.tmp / 'normal.jsonl'
+        normal.write_text(json.dumps({'type': 'cost-state'}) + '\n', encoding='utf-8')
+        self.assertIsNone(an.transcript_continued_in(normal))
+
+    def test_transcript_starts_with_compact_continuation(self) -> None:
+        tx = self.tmp / 'compacted.jsonl'
+        tx.write_text('\n'.join([
+            json.dumps({'type': 'session-owner', 'sessionId': 'new-1'}),
+            json.dumps({'type': 'api-request-route', 'provider': 'anthropic'}),
+            json.dumps({
+                'type': 'system', 'subtype': 'compact_boundary',
+                'logicalParentUuid': '90071b98-e136-4885-a5c3-a609050dfc21',
+            }),
+        ]) + '\n', encoding='utf-8')
+        self.assertTrue(an.transcript_starts_with_compact_continuation(tx))
+
+        no_parent = self.tmp / 'no-parent.jsonl'
+        no_parent.write_text(
+            json.dumps({'type': 'system', 'subtype': 'compact_boundary'}) + '\n',
+            encoding='utf-8',
+        )
+        self.assertFalse(an.transcript_starts_with_compact_continuation(no_parent))
+
+    def test_register_auto_retires_continued_in_predecessor_and_transfers_inbox(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        old_id = '11111111-0000-0000-0000-000000000001'
+        new_id = '22222222-0000-0000-0000-000000000002'
+        sender_id = '33333333-0000-0000-0000-000000000003'
+        shared_pid = 424242
+
+        old_tx = self.tmp / f'{old_id}.jsonl'
+        old_tx.write_text(
+            json.dumps({'type': 'continued-in', 'continuedInSessionId': new_id}) + '\n'
+            + json.dumps({'type': 'cost-state'}) + '\n',
+            encoding='utf-8',
+        )
+
+        # 注册旧会话并放一封未读信到旧收件箱
+        with mock.patch.dict(os.environ, {'AGENTNET_ID': old_id, an.AGENTNET_PID_ENV: str(shared_pid)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            an.cmd_register(argparse.Namespace(topics=None, name='old-main'))
+            ctx_old = an.Ctx()
+            an.merge_info(ctx_old.info_path, {'compact_scan_transcript': str(old_tx)})
+            an.write_letter(ctx_old, sender_id, old_id, '重要通知', '请看这里', 'letter', 'th-1', None, None)
+
+        # 新会话以相同 pid 注册：应自动归档旧壳、迁移未读信，且不杀 shared_pid
+        killed: list[int] = []
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {'AGENTNET_ID': new_id, an.AGENTNET_PID_ENV: str(shared_pid)}), \
+                mock.patch.object(an, 'terminate_pid', lambda p: (killed.append(p), (True, 'mock'))[1]), \
+                contextlib.redirect_stdout(buf):
+            an.cmd_register(argparse.Namespace(topics=None, name='new-main'))
+
+        self.assertEqual(killed, [], '共用 pid 绝不能在自动归档旧壳时被终止')
+        ctx_new = an.Workspace(an.Ctx().slug)
+        self.assertFalse((ctx_new.agents_dir / old_id).exists(), '旧壳应已移入 archive/')
+        archived = an.archived_copy(ctx_new, old_id)
+        self.assertIsNotNone(archived)
+        assert archived is not None
+        arch_meta, _ = an.read_info(archived / 'info.md')
+        self.assertEqual(arch_meta.get('continued_in'), new_id)
+        self.assertEqual(len(an.inbox_letters(ctx_new, new_id)), 1, '旧收件箱未读信应已迁移到新会话')
+        self.assertIn(new_id[:8], buf.getvalue())
+
+        # 发信与回信到旧 id 均应明确拒收并提示新 id（不再建议 restore 旧壳）
+        _, why_resolve = an.resolve_target(ctx_new, old_id[:8], allow_archived=False)
+        self.assertIsNotNone(why_resolve)
+        assert why_resolve is not None
+        self.assertIn(new_id[:8], why_resolve)
+        self.assertIn(new_id, why_resolve)
+
+        why_deliver = an.undeliverable_reason(ctx_new, old_id, force=False)
+        self.assertIsNotNone(why_deliver)
+        assert why_deliver is not None
+        self.assertIn(new_id[:8], why_deliver)
+        self.assertIsNone(an.undeliverable_reason(ctx_new, old_id, force=True))
+
+    def test_session_start_auto_retires_compact_rotation_without_continued_in(self) -> None:
+        """自动压缩换 ID 时旧会话记录没有 continued-in，但新记录开头有 compact_boundary + logicalParentUuid。"""
+        import contextlib
+        import io
+        from unittest import mock
+
+        old_id = '44444444-0000-0000-0000-000000000004'
+        new_id = '55555555-0000-0000-0000-000000000005'
+        sender_id = '66666666-0000-0000-0000-000000000006'
+        shared_pid = 515151
+
+        old_tx = self.tmp / f'{old_id}.jsonl'
+        old_tx.write_text(json.dumps({'type': 'cost-state'}) + '\n', encoding='utf-8')
+        new_tx = self.tmp / f'{new_id}.jsonl'
+        new_tx.write_text('\n'.join([
+            json.dumps({'type': 'session-owner', 'sessionId': new_id}),
+            json.dumps({
+                'type': 'system', 'subtype': 'compact_boundary',
+                'logicalParentUuid': 'parent-uuid-001',
+            }),
+        ]) + '\n', encoding='utf-8')
+
+        # 构造旧登记（注册更早，无 continued-in，有一封未读信）
+        with mock.patch.dict(os.environ, {'AGENTNET_ID': old_id, an.AGENTNET_PID_ENV: str(shared_pid)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            an.cmd_register(argparse.Namespace(topics=None, name=None))
+            ctx_old = an.Ctx()
+            earlier = an.now() - timedelta(minutes=10)
+            an.merge_info(ctx_old.info_path, {
+                'registered_at': earlier, 'last_active': earlier,
+                'compact_scan_transcript': str(old_tx),
+            })
+            an.write_letter(ctx_old, sender_id, old_id, '压缩前漏信', '正文', 'letter', 'th-2', None, None)
+
+        # 新会话通过 SessionStart 钩子接入
+        payload = json.dumps({'session_id': new_id, 'transcript_path': str(new_tx)})
+        buf = io.StringIO()
+        killed: list[int] = []
+        with mock.patch.dict(os.environ, {an.AGENTNET_PID_ENV: str(shared_pid)}), \
+                mock.patch.object(os.environ, 'get', wraps=os.environ.get):
+            os.environ.pop('AGENTNET_ID', None)
+            with mock.patch.object(sys, 'stdin', io.StringIO(payload)), \
+                    mock.patch.object(an, 'terminate_pid', lambda p: (killed.append(p), (True, 'mock'))[1]), \
+                    contextlib.redirect_stdout(buf):
+                an.cmd_hook(argparse.Namespace(event='session-start'))
+
+        self.assertEqual(killed, [])
+        ws = an.Workspace(an.Ctx().slug)
+        self.assertFalse((ws.agents_dir / old_id).exists(), '自动压缩后旧壳应已自动归档')
+        self.assertEqual(len(an.inbox_letters(ws, new_id)), 1, '旧收件箱未读信应已转入新会话')
+        out = buf.getvalue()
+        self.assertIn(old_id[:8], out)
+        self.assertIn('1 封未读信', out)
+
+    def test_stale_same_pid_takeover_without_transcript_and_ephemeral_subsession(self) -> None:
+        """无任何会话记录文件时，超时同 pid 接管仍能识别后继、拒投旧壳、sweep 归档并转信；
+        同时短命子调用（注册晚于父会话）绝不反客为主，且不被父 pid 救活。"""
+        import contextlib
+        import io
+
+        old_id = '77777777-0000-0000-0000-000000000007'
+        new_id = '88888888-0000-0000-0000-000000000008'
+        sub_id = '99999999-0000-0000-0000-000000000009'
+        sender_id = 'aaaaaaaa-0000-0000-0000-000000000001'
+        live_pid = os.getpid()
+
+        self.register(name='sender')
+        ctx = self.ctx()
+        ref = an.now()
+
+        # 1. old_id：更早注册、静默 3 小时、无 poller、与 live_pid 同进程、收件箱有 1 封未读信
+        (ctx.agents_dir / old_id / 'inbox').mkdir(parents=True, exist_ok=True)
+        an.merge_info(ctx.info_path_of(old_id), {
+            'id': old_id, 'workspace': ctx.slug, 'kind': 'claude-code',
+            'cwd': str(self.tmp), 'status': an.STATUS_ACTIVE, 'pid': live_pid,
+            'registered_at': ref - timedelta(hours=5),
+            'last_active': ref - timedelta(hours=3),
+        })
+        an.write_letter(ctx, sender_id, old_id, '发给旧壳', '内容', 'letter', 'th-3', None, None)
+
+        # 2. new_id：晚于 old_id 注册、刚刷新心跳、同 live_pid（当前真正主人）
+        (ctx.agents_dir / new_id / 'inbox').mkdir(parents=True, exist_ok=True)
+        an.merge_info(ctx.info_path_of(new_id), {
+            'id': new_id, 'workspace': ctx.slug, 'kind': 'claude-code',
+            'cwd': str(self.tmp), 'status': an.STATUS_ACTIVE, 'pid': live_pid,
+            'registered_at': ref - timedelta(hours=2),
+            'last_active': ref,
+        })
+
+        # 3. sub_id：晚于 new_id 注册的短命子调用，已静默 1 小时（绝不能把 new_id 当成被接续者）
+        (ctx.agents_dir / sub_id / 'inbox').mkdir(parents=True, exist_ok=True)
+        an.merge_info(ctx.info_path_of(sub_id), {
+            'id': sub_id, 'workspace': ctx.slug, 'kind': 'claude-code',
+            'cwd': str(self.tmp), 'status': an.STATUS_ACTIVE, 'pid': live_pid,
+            'registered_at': ref - timedelta(hours=1, minutes=5),
+            'last_active': ref - timedelta(hours=1),
+        })
+
+        # new_id 自己完全正常可投
+        self.assertIsNone(an.pid_owned_by_other_active(ctx, new_id, an.read_info(ctx.info_path_of(new_id))[0], at=ref))
+        self.assertIsNone(an.undeliverable_reason(ctx, new_id, force=False))
+
+        # old_id 被判已接续到 new_id，投递被拒且提示新 id
+        why_old = an.undeliverable_reason(ctx, old_id, force=False)
+        self.assertIsNotNone(why_old)
+        assert why_old is not None
+        self.assertIn(new_id[:8], why_old)
+
+        # sub_id 不被父 pid 救活，投递被拒为 presumed-dead（不误报为接续到 new_id）
+        why_sub = an.undeliverable_reason(ctx, sub_id, force=False)
+        self.assertIsNotNone(why_sub)
+        assert why_sub is not None
+        self.assertIn('presumed-dead', why_sub)
+
+        # who --alive 只含 new_id 与 sender，不含 old_id 和 sub_id
+        who_buf = io.StringIO()
+        with contextlib.redirect_stdout(who_buf):
+            an.cmd_who(argparse.Namespace(alive=True, topic=None, workspace=None, include_archived=False))
+        who_out = who_buf.getvalue()
+        self.assertIn(new_id[:8], who_out)
+        self.assertNotIn(old_id[:8], who_out)
+        self.assertNotIn(sub_id[:8], who_out)
+
+        # sweep：归档 old_id（记 continued_in=new_id 并转信到 new_id）；sub_id 若超归档阈值则普通归档不写 continued_in
+        an.merge_info(ctx.info_path_of(sub_id), {'last_active': ref - timedelta(hours=3)})
+        with contextlib.redirect_stdout(io.StringIO()):
+            an.cmd_sweep(argparse.Namespace(dry_run=False, quiet=False))
+
+        self.assertFalse((ctx.agents_dir / old_id).exists())
+        self.assertFalse((ctx.agents_dir / sub_id).exists())
+        self.assertTrue((ctx.agents_dir / new_id).exists(), '当前主人绝不能被 sweep 误归档')
+        self.assertEqual(len(an.inbox_letters(ctx, new_id)), 1, 'sweep 应把旧壳未读信转给新会话')
+
+        old_arch = an.archived_copy(ctx, old_id)
+        sub_arch = an.archived_copy(ctx, sub_id)
+        assert old_arch is not None and sub_arch is not None
+        self.assertEqual(an.read_info(old_arch / 'info.md')[0].get('continued_in'), new_id)
+        self.assertIsNone(an.read_info(sub_arch / 'info.md')[0].get('continued_in'))
+
+    def test_kill_reset_and_archive_protect_shared_pid(self) -> None:
+        """共用 pid 时：kill / reset / 看板 kill 必须拒绝；archive --force 只归档不杀共用 pid；
+        已接续旧壳无需 --force 即可安全归档（且手工 archive 不搬运旧信箱）。"""
+        import contextlib
+        import io
+        from unittest import mock
+
+        shared_pid = 616161
+        peer_a = 'a1111111-0000-0000-0000-000000000001'
+        peer_b = 'b2222222-0000-0000-0000-000000000002'
+        self.register(name='caller')
+        ctx = self.ctx()
+        ref = an.now()
+
+        for aid, extra in (
+            (peer_a, {'spawn_recipe': {'mode': 'tab', 'window': '', 'role': 'peer', 'name': 'a', 'topics': []}}),
+            (peer_b, {}),
+        ):
+            (ctx.agents_dir / aid / 'inbox').mkdir(parents=True, exist_ok=True)
+            an.merge_info(ctx.info_path_of(aid), {
+                'id': aid, 'workspace': ctx.slug, 'kind': 'claude-code',
+                'cwd': str(self.tmp), 'status': an.STATUS_ACTIVE,
+                'pid': shared_pid, 'registered_at': ref, 'last_active': ref, **extra,
+            })
+
+        killed: list[int] = []
+        with mock.patch.object(an, 'terminate_pid', lambda p: (killed.append(p), (True, 'mock'))[1]), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                an.cmd_kill(an.build_parser().parse_args(['kill', peer_a[:8]]))
+            with self.assertRaises(SystemExit):
+                an.cmd_reset(an.build_parser().parse_args(['reset', peer_a[:8], '--task', 'redo']))
+            res = an.run_console_action(ctx, {'verb': 'kill', 'target': peer_a[:8]})
+            self.assertIn('拒绝终止', res)
+            self.assertEqual(killed, [], '共用 pid 绝不能被 kill / reset / 看板 kill 终止')
+
+            # archive --force 安全归档 peer_a，跳过 terminate_pid(shared_pid)
+            an.cmd_archive(an.build_parser().parse_args(['archive', '--force', peer_a[:8]]))
+        self.assertEqual(killed, [], 'archive --force 对共用 pid 只能归档登记、不得杀进程')
+        self.assertFalse((ctx.agents_dir / peer_a).exists())
+        self.assertTrue((ctx.agents_dir / peer_b).exists())
+
+        # 已接续旧壳（无需 --force）：直接 archive 成功，不杀 pid，且手工 archive 保留旧信在归档里不转信
+        peer_c = 'c3333333-0000-0000-0000-000000000003'
+        (ctx.agents_dir / peer_c / 'inbox').mkdir(parents=True, exist_ok=True)
+        an.merge_info(ctx.info_path_of(peer_c), {
+            'id': peer_c, 'workspace': ctx.slug, 'kind': 'claude-code',
+            'cwd': str(self.tmp), 'status': an.STATUS_ACTIVE,
+            'pid': shared_pid, 'registered_at': ref - timedelta(hours=2),
+            'last_active': ref - timedelta(hours=1),
+        })
+        an.write_letter(ctx, self.agent_id, peer_c, '已手工读过', '不转', 'letter', 'th-4', None, None)
+
+        with mock.patch.object(an, 'terminate_pid', lambda p: (killed.append(p), (True, 'mock'))[1]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            an.cmd_archive(an.build_parser().parse_args(['archive', peer_c[:8]]))
+        self.assertEqual(killed, [])
+        self.assertFalse((ctx.agents_dir / peer_c).exists())
+        self.assertEqual(len(an.inbox_letters(ctx, peer_b)), 0, '手工 archive 不应把旧信强转给新会话')
+        c_arch = an.archived_copy(ctx, peer_c)
+        assert c_arch is not None
+        self.assertEqual(an.read_info(c_arch / 'info.md')[0].get('continued_in'), peer_b)
+
+    def test_continuation_chain_and_restore_warning(self) -> None:
+        """多跳接续链 A -> B -> C 解析到 C，带环不死循环，restore 已接续旧壳输出告警。"""
+        import contextlib
+        import io
+
+        a_id = 'd1111111-0000-0000-0000-000000000001'
+        b_id = 'd2222222-0000-0000-0000-000000000002'
+        c_id = 'd3333333-0000-0000-0000-000000000003'
+        self.register(name='caller')
+        ctx = self.ctx()
+        ref = an.now()
+
+        for aid in (a_id, b_id, c_id):
+            (ctx.agents_dir / aid / 'inbox').mkdir(parents=True, exist_ok=True)
+            an.merge_info(ctx.info_path_of(aid), {
+                'id': aid, 'workspace': ctx.slug, 'kind': 'claude-code',
+                'cwd': str(self.tmp), 'status': an.STATUS_ACTIVE,
+                'pid': 0, 'registered_at': ref, 'last_active': ref,
+            })
+        an.archive_agent(ctx, a_id, 'test', f'continued in {b_id[:8]}', extra_meta={'continued_in': b_id})
+        an.archive_agent(ctx, b_id, 'test', f'continued in {c_id[:8]}', extra_meta={'continued_in': c_id})
+
+        self.assertEqual(an.resolve_continuation_chain(ctx, a_id), c_id)
+
+        # 环保护：C -> A 不死循环
+        an.merge_info(ctx.info_path_of(c_id), {'continued_in': a_id})
+        self.assertEqual(an.resolve_continuation_chain(ctx, a_id), c_id)
+
+        restore_buf = io.StringIO()
+        with contextlib.redirect_stdout(restore_buf):
+            an.cmd_restore(argparse.Namespace(target=a_id[:8]))
+        self.assertIn('[WARN]', restore_buf.getvalue())
+        self.assertIn(b_id[:8], restore_buf.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
