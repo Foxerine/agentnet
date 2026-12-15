@@ -232,6 +232,24 @@ class Config:
         return value
 
     @classmethod
+    def role_strict_mcp(cls, name: str) -> bool:
+        """claude 兼容角色是否传 ``--strict-mcp-config``（``[roles.*].strict_mcp_config``，默认 ``false``）。
+
+        为什么要它：Claude Code 在新 worktree 启动时会向上扫描父目录的 ``.mcp.json``，
+        而主仓 ``.claude/settings.local.json`` 里的禁用记录不会随 worktree 继承。
+        无人值守拉起的实例（如代码评审者）因此会永久卡在交互式的
+        「New MCP server found in this project」审批框，不会继续执行任务。
+        开启本项后只认显式 ``--mcp-config``（未传则不加载任何项目/用户 MCP），
+        彻底避免启动期被项目 MCP 弹窗卡死。
+        """
+        value = cls.role(name).get('strict_mcp_config')
+        if value is None:
+            return False
+        if not isinstance(value, bool):
+            _die(f"角色 `{name}` 的 strict_mcp_config 必须是布尔值：{CONFIG_PATH}")
+        return value
+
+    @classmethod
     def role_trusted_dirs(cls, name: str) -> tuple[Path, str] | None:
         """该角色的 harness 把「已信任目录」记在哪：``[roles.*].trusted_dirs_file`` 指向的 JSON 文件里，
         顶层键 ``trusted_dirs_key`` 下的路径数组。两项都不配返回 ``None``（不登记）。
@@ -7040,6 +7058,8 @@ def build_claude_argv(
         blocked_tools: list[str],
         model: str = '',
         settings: str = '',
+        *,
+        strict_mcp_config: bool = False,
 ) -> list[str]:
     """装配 claude 兼容启动器的 argv。
 
@@ -7069,6 +7089,8 @@ def build_claude_argv(
         argv += ['--model', model]
     if settings:
         argv += ['--settings', settings]
+    if strict_mcp_config:
+        argv += ['--strict-mcp-config']
     if blocked_tools:
         # 工具名是纯 ASCII，走 argv 安全；这是角色边界里**真拦得住**的那一半
         argv += ['--disallowed-tools', ','.join(blocked_tools)]
@@ -7138,6 +7160,7 @@ def build_oneshot_argv(
         blocked_tools: list[str],
         model: str = '',
         settings: str = '',
+        strict_mcp_config: bool = False,
 ) -> list[str]:
     """装配一次性调用的 argv。
 
@@ -7164,6 +7187,8 @@ def build_oneshot_argv(
         argv += ['--model', model]
     if settings:
         argv += ['--settings', settings]
+    if strict_mcp_config:
+        argv += ['--strict-mcp-config']
     if blocked_tools:
         argv += ['--disallowed-tools', ','.join(blocked_tools)]
     reject_swallowed_positional(argv, len(executable) + 1)
@@ -7198,7 +7223,8 @@ def oneshot_call(
         session_id=session_id, resume=resume,
         blocked_tools=Config.role_disallowed_tools(role_name),
         model=str(role.get('model') or ''),
-        settings=Config.role_settings(role_name))
+        settings=Config.role_settings(role_name),
+        strict_mcp_config=Config.role_strict_mcp(role_name))
     env = {**os.environ, **Config.role_env(role_name), ONESHOT_ENV: '1'}
     started = time.monotonic()
     timed_out = False
@@ -7465,7 +7491,8 @@ def _build_spawn_child_argv(
         inner = build_claude_argv(
             resolve_launcher(launcher_parts[0]), bootstrap,
             new_id, name, permission_mode, Config.role_disallowed_tools(role_name),
-            str(role.get('model') or ''), Config.role_settings(role_name))
+            str(role.get('model') or ''), Config.role_settings(role_name),
+            strict_mcp_config=Config.role_strict_mcp(role_name))
     else:
         expanded = [
             part.replace('{prompt}', bootstrap)

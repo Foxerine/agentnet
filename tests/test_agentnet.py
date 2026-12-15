@@ -1765,6 +1765,31 @@ class TestSpawnArgv(Base):
                 self.assertRaises(SystemExit):
             an.Config.role_settings('x')
 
+    def test_strict_mcp_flag_is_optional_and_before_variadic(self) -> None:
+        """``strict_mcp_config`` 经 ``--strict-mcp-config`` 传入且位于 variadic 之前。"""
+        self.assertNotIn('--strict-mcp-config', self.build([]))
+        argv = an.build_claude_argv(
+            ['C:/x/claude.exe'], an.BOOTSTRAP_PROMPT, 'sid', 'nm', 'auto', ['Edit'],
+            strict_mcp_config=True)
+        self.assertIn('--strict-mcp-config', argv)
+        self.assertLess(argv.index('--strict-mcp-config'), argv.index('--disallowed-tools'),
+                        '--strict-mcp-config 落在 variadic 之后会被吞掉')
+        oneshot = an.build_oneshot_argv(
+            ['C:/x/claude.exe'], 'drain', session_id='sid', resume=False,
+            blocked_tools=['Edit'], strict_mcp_config=True)
+        self.assertIn('--strict-mcp-config', oneshot)
+        self.assertLess(oneshot.index('--strict-mcp-config'), oneshot.index('--disallowed-tools'))
+
+    def test_role_strict_mcp_reads_config_and_rejects_non_bool(self) -> None:
+        from unittest import mock
+        for role, expected in (({}, False), ({'strict_mcp_config': False}, False), ({'strict_mcp_config': True}, True)):
+            with self.subTest(role=role), \
+                    mock.patch.object(an.Config, 'role', lambda name, r=role: r):
+                self.assertEqual(an.Config.role_strict_mcp('x'), expected)
+        with mock.patch.object(an.Config, 'role', lambda name: {'strict_mcp_config': 'true'}), \
+                self.assertRaises(SystemExit):
+            an.Config.role_strict_mcp('x')
+
     def test_variadic_flag_is_last(self) -> None:
         """``--disallowed-tools <tools...>`` 吞掉其后一切，所以它必须垫底。"""
         argv = self.build(['Edit', 'Write', 'NotebookEdit'])
