@@ -1889,6 +1889,120 @@ class TestSpawnEnv(Base):
         an.build_child_env(base, 'aid', 'x', {'FOO': '1'})
         self.assertEqual(base, {'PATH': '/usr/bin'})
 
+    def test_strips_inherited_color_killers_from_parent_tool_shell(self) -> None:
+        """父工具 shell 的 TERM=dumb / NO_COLOR / CLICOLOR=0 不得漏进子实例。"""
+        base = {'TERM': 'dumb', 'NO_COLOR': '1', 'CLICOLOR': '0', 'PATH': '/usr/bin'}
+        env = an.build_child_env(base, 'aid', None, {})
+        self.assertNotIn('TERM', env)
+        self.assertNotIn('NO_COLOR', env)
+        self.assertNotIn('CLICOLOR', env)
+        self.assertNotIn('COLORTERM', env, '非交互且无 WT_SESSION 时不凭空伪造 COLORTERM')
+        self.assertEqual(env['PATH'], '/usr/bin')
+        self.assertEqual(base['TERM'], 'dumb', '不得修改传入的 base 映射')
+
+    def test_preserves_valid_term_and_clicolor(self) -> None:
+        """合法终端配置与 COLORTERM 原样保留，不粗暴覆盖。"""
+        base = {'TERM': 'screen-256color', 'CLICOLOR': '1', 'COLORTERM': '24bit'}
+        env = an.build_child_env(base, 'aid', None, {}, interactive=True)
+        self.assertEqual(env['TERM'], 'screen-256color')
+        self.assertEqual(env['CLICOLOR'], '1')
+        self.assertEqual(env['COLORTERM'], '24bit')
+
+    def test_interactive_and_wt_session_populate_color_defaults(self) -> None:
+        """交互终端或 Windows Terminal 会话内补齐 xterm-256color / truecolor。"""
+        env_tty = an.build_child_env(
+            {'TERM': 'dumb', 'NO_COLOR': '1'}, 'aid', None, {}, interactive=True)
+        self.assertEqual(env_tty['TERM'], 'xterm-256color')
+        self.assertEqual(env_tty['COLORTERM'], 'truecolor')
+        self.assertNotIn('NO_COLOR', env_tty)
+
+        env_wt = an.build_child_env(
+            {'WT_SESSION': '00000000-0000-0000-0000-000000000001', 'TERM': 'dumb'},
+            'aid', None, {}, interactive=False)
+        self.assertEqual(env_wt['TERM'], 'xterm-256color')
+        self.assertEqual(env_wt['COLORTERM'], 'truecolor')
+
+    def test_role_env_overrides_terminal_sanitization(self) -> None:
+        """角色显式声明的 NO_COLOR / TERM 必须优先于默认色彩清理。"""
+        env = an.build_child_env(
+            {'TERM': 'dumb', 'NO_COLOR': '1'},
+            'aid', None,
+            {'NO_COLOR': '1', 'TERM': 'vt100'},
+            interactive=True,
+        )
+        self.assertEqual(env['NO_COLOR'], '1')
+        self.assertEqual(env['TERM'], 'vt100')
+
+    def test_launch_env_for_spawn_sanitizes_interactive_vs_background(self) -> None:
+        """spawn 传给 wt.exe 的环境剥离色彩禁用变量并补全交互色彩提示。"""
+        base = {'TERM': 'dumb', 'NO_COLOR': '1', 'CLICOLOR': '0', 'PATH': '/usr/bin'}
+        for mode in ('tab', 'window'):
+            env = an._launch_env_for_spawn(base, mode)
+            self.assertEqual(env['TERM'], 'xterm-256color')
+            self.assertEqual(env['COLORTERM'], 'truecolor')
+            self.assertNotIn('NO_COLOR', env)
+            self.assertNotIn('CLICOLOR', env)
+
+        bg = an._launch_env_for_spawn(base, 'background')
+        self.assertNotIn('TERM', bg)
+        self.assertNotIn('COLORTERM', bg)
+        self.assertNotIn('NO_COLOR', bg)
+        self.assertNotIn('CLICOLOR', bg)
+        self.assertEqual(base['TERM'], 'dumb')
+
+    def test_cmd_run_inherits_stderr_on_tty(self) -> None:
+        """交互 TTY 下 cmd_run 直接继承 stderr（不套 PIPE），并补齐色彩环境变量。"""
+        import subprocess
+        from unittest import mock
+
+        captured_kwargs: dict[str, object] = {}
+
+        class _FakeProc:
+            def wait(self) -> int:
+                return 0
+
+        def _fake_popen(_argv: list[str], **kwargs: object) -> _FakeProc:
+            captured_kwargs.update(kwargs)
+            return _FakeProc()
+
+        ns = an.build_parser().parse_args(
+            ['run', '--id', 'dddddddd-0000-0000-0000-000000000004', '--', sys.executable, '-c', 'pass'])
+        with mock.patch.dict(os.environ, {'TERM': 'dumb', 'NO_COLOR': '1', 'CLICOLOR': '0'}), \
+                mock.patch.object(an, '_stream_is_tty', return_value=True), \
+                mock.patch.object(subprocess, 'Popen', side_effect=_fake_popen):
+            with self.assertRaises(SystemExit) as caught:
+                an.cmd_run(ns)
+
+        self.assertEqual(caught.exception.code, 0)
+        self.assertNotIn('stderr', captured_kwargs, 'TTY 模式下不得给子进程套 stderr=PIPE')
+        child_env = captured_kwargs['env']
+        assert isinstance(child_env, dict)
+        self.assertEqual(child_env['TERM'], 'xterm-256color')
+        self.assertEqual(child_env['COLORTERM'], 'truecolor')
+        self.assertNotIn('NO_COLOR', child_env)
+        self.assertNotIn('CLICOLOR', child_env)
+
+    def test_cmd_run_pipes_stderr_and_reports_crash_tail_when_non_tty(self) -> None:
+        """非 TTY 模式下 cmd_run 保留 stderr tee，崩溃尾部仍上报给拉起方。"""
+        from unittest import mock
+
+        reported: list[tuple[str, int, list[str]]] = []
+        code = "import sys; sys.stderr.write('boom-1\\nboom-2\\n'); sys.exit(3)"
+        ns = an.build_parser().parse_args(
+            ['run', '--id', 'eeeeeeee-0000-0000-0000-000000000005', '--', sys.executable, '-c', code])
+        with mock.patch.object(an, '_stream_is_tty', return_value=False), \
+                mock.patch.object(an, 'exit_code_for_terminal', side_effect=lambda _aid, rc: rc), \
+                mock.patch.object(an, 'notify_spawner_of_crash',
+                                  side_effect=lambda aid, rc, tail: reported.append((aid, rc, list(tail)))):
+            with self.assertRaises(SystemExit) as caught:
+                an.cmd_run(ns)
+
+        self.assertEqual(caught.exception.code, 3)
+        self.assertEqual(len(reported), 1)
+        self.assertEqual(reported[0][0], 'eeeeeeee-0000-0000-0000-000000000005')
+        self.assertEqual(reported[0][1], 3)
+        self.assertEqual(reported[0][2], ['boom-1', 'boom-2'])
+
 
 # ══════════════════════════════════════════════════════════════════════════
 # 归档后的空壳复活

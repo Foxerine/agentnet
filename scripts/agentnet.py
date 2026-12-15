@@ -6888,20 +6888,58 @@ INHERITED_MARKERS_TO_DROP = (
 """
 
 
+def _stream_is_tty(stream: Any) -> bool:
+    """判断流是否连接到真实交互终端；异常或无 isatty 时保守返回 False。"""
+    try:
+        return bool(stream is not None and stream.isatty())
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def _sanitize_terminal_env(env: dict[str, str], *, interactive: bool) -> dict[str, str]:
+    """清理从父工具 shell 泄漏进新终端的禁用色彩变量，并在交互终端补齐色彩能力提示。
+
+    父实例常在非交互工具 shell（带 ``TERM=dumb`` / ``NO_COLOR`` / ``CLICOLOR=0``）里执行
+    ``agentnet spawn``；若原样透传给新开的交互窗口或子进程，TUI（Claude Code / agy / codex）
+    会误判终端不支持色彩而完全无色。本函数只清继承污染，不覆盖随后应用的 ``role_env``。
+    """
+    if (env.get('TERM') or '').strip().lower() == 'dumb':
+        env.pop('TERM', None)
+    env.pop('NO_COLOR', None)
+    if (env.get('CLICOLOR') or '').strip() == '0':
+        env.pop('CLICOLOR', None)
+    if interactive:
+        if not (env.get('TERM') or '').strip():
+            env['TERM'] = 'xterm-256color'
+        if not (env.get('COLORTERM') or '').strip():
+            env['COLORTERM'] = 'truecolor'
+    return env
+
+
+def _launch_env_for_spawn(base: Mapping[str, str], effective_mode: str) -> dict[str, str]:
+    """为 ``spawn`` 拉起终端进程（如 ``wt.exe``）准备环境，防止工具 shell 的 ``TERM=dumb`` 污染新标签页。"""
+    env = dict(base)
+    return _sanitize_terminal_env(env, interactive=(effective_mode != 'background'))
+
+
 def build_child_env(
         base: Mapping[str, str],
         agent_id: str,
         topics: str | None,
         role_env: Mapping[str, str],
+        *,
+        interactive: bool = False,
 ) -> dict[str, str]:
     """装配被拉起实例的环境变量。
 
     :param base: 继承来源，通常是 ``os.environ``
     :param role_env: 角色声明的覆盖项，**最后生效**——它表达"同一个 CLI、不同后端"，
         必须能盖住继承来的同名变量，否则调用方的后端配置会漏进子实例
+    :param interactive: 是否运行在真实交互终端里；为 True 或存在 ``WT_SESSION`` 时补齐终端色彩变量
     """
     env = {key: value for key, value in base.items()
            if key not in INHERITED_MARKERS_TO_DROP}
+    _sanitize_terminal_env(env, interactive=interactive or bool(env.get('WT_SESSION')))
     env['AGENTNET_ID'] = agent_id
     if topics:
         env['AGENTNET_TOPICS'] = topics
@@ -7447,7 +7485,8 @@ def _execute_spawn_request(req: dict[str, Any]) -> dict[str, Any]:
             mode, window, name, launch_cwd, child, slug, allow_focus=False)
         if effective_mode == 'background':
             return {'ok': False, 'error': '未找到 wt.exe，无法在桌面打开新终端窗口'}
-        subprocess.Popen(argv, cwd=launch_cwd, close_fds=True, stdin=subprocess.DEVNULL)
+        subprocess.Popen(argv, cwd=launch_cwd, close_fds=True, stdin=subprocess.DEVNULL,
+                         env=_launch_env_for_spawn(os.environ, effective_mode))
         return {
             'ok': True,
             'mode': effective_mode,
@@ -8358,7 +8397,8 @@ def cmd_spawn(args: argparse.Namespace) -> None:
             # ——而发起方的 stdin 来自哪里，spawn 这一侧**完全不可控**（管道 / 重定向 / 另一个工具）。
             # ⭐ 这是"信任边界"问题，⛔ 不是洁癖：拉起方的输入流不该成为子实例的提示词通道。
             # ⚠ 对 `wt` 那几个 mode 无影响（新终端有自己的控制台，不读父进程 stdin）。
-            subprocess.Popen(argv, cwd=launch_cwd, close_fds=True, stdin=subprocess.DEVNULL)
+            subprocess.Popen(argv, cwd=launch_cwd, close_fds=True, stdin=subprocess.DEVNULL,
+                             env=_launch_env_for_spawn(os.environ, effective_mode))
         except FileNotFoundError as exc:
             _die(f"启动失败（找不到可执行文件）: {argv[0]}\n  {exc}")
 
@@ -8921,7 +8961,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         _die('`--` 之后需要给出要运行的命令，例如：agentnet run -- codex "..."')
     agent_id = args.id or str(uuid.uuid4())
     role_env = Config.role_env(args.role) if args.role else {}
-    env = build_child_env(os.environ, agent_id, args.topics, role_env)
+    interactive_tty = _stream_is_tty(sys.stdout) or _stream_is_tty(sys.stderr)
+    env = build_child_env(os.environ, agent_id, args.topics, role_env,
+                          interactive=interactive_tty)
     if args.workspace_cwd:
         env[WORKSPACE_CWD_ENV] = args.workspace_cwd
     # 🔴 让被拉起方登记**本进程**的 pid，而不是它自己那条转瞬即逝的 shell 的
@@ -8937,28 +8979,30 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(f"{banner}  →  {' '.join(rest)}", flush=True)
     # Windows 上 .cmd/.bat 不是可执行映像，CreateProcess 起不了；交给 cmd.exe 解释
     argv = resolve_launcher(rest[0]) + rest[1:]
-    # 🔴 **真 tee**：边**原样透传** stderr，边留最后几行做崩溃取证（2026-09-18，`b3698dc9` 提）。
-    #
-    # ⛔ **不能改成 `capture_output=True`**：那会把 stderr 攒到进程结束才吐出来，
-    # 而这个终端页正是人**实时**看 harness 在干什么的地方。
-    # ⇒ 必须一边写出去、一边留副本。
+    # 交互终端（stderr 本身是 TTY）直接继承 stderr，保住子进程 stderr.isatty() 与 ConPTY VT 色彩
+    # （套 PIPE 会让依赖 stderr 判 TTY 的 TUI 降级为无色；窗口本身可见崩溃输出，退出码仍照常上报）。
+    # 非交互 / 后台模式（stderr 非 TTY）继续走真 tee 管道，边透传边保留最后几行做崩溃取证。
     tail: 'collections.deque[str]' = collections.deque(maxlen=CRASH_STDERR_TAIL_LINES)
-    proc = subprocess.Popen(argv, env=env, stderr=subprocess.PIPE)
+    if _stream_is_tty(sys.stderr):
+        proc = subprocess.Popen(argv, env=env)
+        returncode = proc.wait()
+    else:
+        proc = subprocess.Popen(argv, env=env, stderr=subprocess.PIPE)
 
-    def _pump() -> None:
-        assert proc.stderr is not None
-        for raw in proc.stderr:
-            line = raw.decode('utf-8', 'replace')
-            sys.stderr.write(line)          # 原样透传，⛔ 不改变终端观感
-            sys.stderr.flush()
-            stripped = line.rstrip('\r\n')
-            if stripped:
-                tail.append(stripped)
+        def _pump() -> None:
+            assert proc.stderr is not None
+            for raw in proc.stderr:
+                line = raw.decode('utf-8', 'replace')
+                sys.stderr.write(line)          # 原样透传，⛔ 不改变终端观感
+                sys.stderr.flush()
+                stripped = line.rstrip('\r\n')
+                if stripped:
+                    tail.append(stripped)
 
-    pump = threading.Thread(target=_pump, daemon=True)
-    pump.start()
-    returncode = proc.wait()
-    pump.join(timeout=5)                    # 管道残余；⛔ 不无限等，免得挂死终端
+        pump = threading.Thread(target=_pump, daemon=True)
+        pump.start()
+        returncode = proc.wait()
+        pump.join(timeout=5)                    # 管道残余；⛔ 不无限等，免得挂死终端
     code = exit_code_for_terminal(agent_id, returncode)
     # 非零 ⇒ `exit_code_for_terminal` 已判定这是**真崩溃**（被 kill 的会被它归零）
     # ⇒ 当场通知拉起方。⚠ 该函数全程吞异常，⛔ 不会改变下面这个退出码。
